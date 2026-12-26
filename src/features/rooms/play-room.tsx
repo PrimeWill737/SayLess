@@ -75,8 +75,10 @@ export function PlayRoom({
     "correct" | "skip" | "forbidden" | "answer" | null
   >(null);
   const [answerInput, setAnswerInput] = useState("");
+  const [cardColorIndex, setCardColorIndex] = useState(0);
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
+  const shownPromptId = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     const response = await fetch(`/api/rooms/${roomCode}/play`, {
@@ -136,6 +138,13 @@ export function PlayRoom({
     const timer = window.setInterval(() => setClock(Date.now()), 250);
     return () => window.clearInterval(timer);
   }, []);
+  const promptId = data?.card?.id ?? data?.question?.id ?? null;
+  useEffect(() => {
+    if (!promptId || shownPromptId.current === promptId) return;
+    if (shownPromptId.current !== null)
+      setCardColorIndex((index) => (index + 1) % 6);
+    shownPromptId.current = promptId;
+  }, [promptId]);
   const countdownTarget = data?.turn
     ? new Date(data.turn.startedAt).getTime()
     : (initialCountdownUntil ?? 0);
@@ -428,7 +437,9 @@ export function PlayRoom({
         ))}
       </div>
       {messageGame && data.question ? (
-        <div className="active-word-card message-question-card">
+        <div
+          className={`active-word-card message-question-card word-card-color-${cardColorIndex}`}
+        >
           <small>{data.question.mode.replaceAll("_", " ")}</small>
           <h2>{data.question.prompt}</h2>
           {data.question.mode === "guess_sermon" &&
@@ -483,7 +494,7 @@ export function PlayRoom({
           />
         </div>
       ) : (data.turn?.isDescriber || canCallTaboo) && data.card ? (
-        <div className="active-word-card">
+        <div className={`active-word-card word-card-color-${cardColorIndex}`}>
           <div className="active-word-card-header">
             <small>{data.card.category}</small>
             <h2>{data.card.targetWord}</h2>

@@ -456,15 +456,11 @@ export async function PATCH(request: Request, context: Context) {
     if ("roomId" in result && result.roomId && result.eventName) {
       broadcastRoomEvent(result.roomId, result.eventName);
     }
-    const fresh = await fetchPlayState(code, guest.playerId);
-    return Response.json(
-      {
-        ...result,
-        ...(fresh && !fresh.notFound ? { state: fresh.payload } : {}),
-      },
-      { headers: { "Cache-Control": "no-store" } },
-    );
+    return Response.json(result, {
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
+    console.error("Game action failed", error);
     if (error instanceof z.ZodError)
       return Response.json({ error: "Invalid game action." }, { status: 400 });
     if (error instanceof Error && error.message === "INVALID_ORIGIN")

@@ -1511,6 +1511,53 @@ input:focus-visible {
   margin: 11px 0 17px;
   color: var(--ink);
 }
+.word-card-color-0 {
+  --prompt-top: #263a4a;
+  --prompt-body: #365367;
+  --prompt-accent: #aee1f2;
+}
+.word-card-color-1 {
+  --prompt-top: #47304b;
+  --prompt-body: #65466b;
+  --prompt-accent: #f2b8e4;
+}
+.word-card-color-2 {
+  --prompt-top: #30483d;
+  --prompt-body: #456653;
+  --prompt-accent: #b7e5bd;
+}
+.word-card-color-3 {
+  --prompt-top: #59402b;
+  --prompt-body: #785638;
+  --prompt-accent: #ffd09b;
+}
+.word-card-color-4 {
+  --prompt-top: #3c3b62;
+  --prompt-body: #555585;
+  --prompt-accent: #d1c8ff;
+}
+.word-card-color-5 {
+  --prompt-top: #57383a;
+  --prompt-body: #754b4d;
+  --prompt-accent: #ffb9ad;
+}
+.active-word-card[class*="word-card-color-"] {
+  background: var(--prompt-body);
+}
+.active-word-card[class*="word-card-color-"] .active-word-card-header {
+  background: var(--prompt-top);
+}
+.active-word-card[class*="word-card-color-"] .dont-say-label,
+.active-word-card[class*="word-card-color-"] .forbidden-words span {
+  color: var(--prompt-accent);
+}
+.active-word-card.message-question-card[class*="word-card-color-"] {
+  color: #fff;
+}
+.active-word-card.message-question-card[class*="word-card-color-"] h2,
+.active-word-card.message-question-card[class*="word-card-color-"] > small {
+  color: #fff;
+}
 .lobby-settings-bar {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1973,12 +2020,7 @@ input:focus-visible {
 
 .skeleton-block {
   border-radius: 10px;
-  background: linear-gradient(
-    90deg,
-    #eae9e2 25%,
-    #f4f3ee 50%,
-    #eae9e2 75%
-  );
+  background: linear-gradient(90deg, #eae9e2 25%, #f4f3ee 50%, #eae9e2 75%);
   background-size: 200% 100%;
   animation: skeleton-shimmer 1.5s infinite linear;
 }
