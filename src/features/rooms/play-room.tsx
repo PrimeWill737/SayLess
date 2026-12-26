@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ReportControl } from "@/features/rooms/report-control";
 import { PageSkeleton } from "@/components/loaders";
+import { readJsonSafe } from "@/lib/http/read-json";
 
 type GameData = {
   game: {
@@ -64,7 +65,11 @@ export function PlayRoom({
     const response = await fetch(`/api/rooms/${roomCode}/play`, {
       cache: "no-store",
     });
-    const next = await response.json();
+    const next = await readJsonSafe<GameData & { error?: string }>(response);
+    if (!next)
+      throw new Error(
+        "Game service returned an empty response. Please retry.",
+      );
     if (!response.ok)
       throw new Error(next.error ?? "Could not load game state.");
     setData(next);
@@ -145,9 +150,9 @@ export function PlayRoom({
             idempotencyKey: crypto.randomUUID(),
           }),
         });
-        const result = await response.json();
+        const result = await readJsonSafe<{ error?: string }>(response);
         if (!response.ok)
-          throw new Error(result.error ?? "Turn action failed.");
+          throw new Error(result?.error ?? "Turn action failed.");
         await refresh();
         setAnswerInput("");
       } catch (cause) {
@@ -177,7 +182,23 @@ export function PlayRoom({
   if (!data)
     return error ? (
       <section className="room-panel" aria-live="polite">
-        {error}
+        <p role="alert">{error}</p>
+        <button
+          type="button"
+          className="button button-dark"
+          onClick={() => {
+            setError("");
+            void refresh().catch((cause) =>
+              setError(
+                cause instanceof Error
+                  ? cause.message
+                  : "Could not load game state.",
+              ),
+            );
+          }}
+        >
+          Retry
+        </button>
       </section>
     ) : (
       <PageSkeleton variant="room" label="Loading game…" />
@@ -469,7 +490,7 @@ export function PlayRoom({
             disabled={busy || secondsLeft === 0}
             onClick={() => void submit("forbidden")}
           >
-            TABOO (-1 point)
+            TABOO
           </button>
           <span>Tap if the active player says a forbidden word.</span>
         </div>

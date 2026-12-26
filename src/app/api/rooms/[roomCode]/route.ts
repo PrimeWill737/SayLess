@@ -50,76 +50,84 @@ async function roomCode(context: Context) {
 }
 
 export async function GET(_request: Request, context: Context) {
-  if (!sql)
+  try {
+    if (!sql)
+      return Response.json(
+        { error: "Room service is not configured." },
+        { status: 503 },
+      );
+    const code = await roomCode(context);
+    if (!code)
+      return Response.json({ error: "Room not found." }, { status: 404 });
+    const guest = await getCurrentGuest();
+    const [room] = await sql`
+      select r.id, r.code, r.game_section as "gameSection", r.status, r.join_policy as "joinPolicy", r.visibility,
+        r.max_players as "maxPlayers", r.settings, r.host_player_id = ${guest?.playerId ?? null}::uuid as "isHost",
+        coalesce(json_agg(json_build_object('id', p.id, 'name', p.display_name, 'avatar', p.avatar_key,
+          'role', m.role, 'ready', m.ready, 'status', m.status, 'teamId', m.team_id,
+          'teamName', t.name, 'teamColor', t.colour_key) order by m.joined_at)
+          filter (where m.id is not null and m.status in ('active','pending')), '[]'::json) as players
+      from public.rooms r
+      left join public.room_members m on m.room_id = r.id
+      left join public.profiles p on p.id = m.player_id
+      left join public.teams t on t.id = m.team_id
+      where r.code = ${code} and r.expires_at > now()
+      group by r.id
+    `;
+    if (!room)
+      return Response.json(
+        { error: "Room not found or expired." },
+        { status: 404 },
+      );
+    const isMember =
+      guest &&
+      room.players.some(
+        (player: { id: string; status: string }) =>
+          player.id === guest.playerId && player.status === "active",
+      );
+    if (!isMember && room.visibility !== "public")
+      return Response.json(
+        { error: "Join this room to see its players." },
+        { status: 403 },
+      );
+    if (
+      !isMember &&
+      guest &&
+      room.players.some(
+        (player: { id: string; status: string }) =>
+          player.id === guest.playerId && player.status === "pending",
+      )
+    ) {
+      return Response.json(
+        {
+          pending: true,
+          room: { code: room.code, status: room.status },
+          playerId: guest.playerId,
+        },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const safeRoom =
+      isMember || (guest && room.host_player_id === guest.playerId)
+        ? room
+        : {
+            code: room.code,
+            gameSection: room.gameSection,
+            status: room.status,
+            maxPlayers: room.maxPlayers,
+            players: [],
+          };
     return Response.json(
-      { error: "Room service is not configured." },
-      { status: 503 },
-    );
-  const code = await roomCode(context);
-  if (!code)
-    return Response.json({ error: "Room not found." }, { status: 404 });
-  const guest = await getCurrentGuest();
-  const [room] = await sql`
-    select r.id, r.code, r.game_section as "gameSection", r.status, r.join_policy as "joinPolicy", r.visibility,
-      r.max_players as "maxPlayers", r.settings, r.host_player_id = ${guest?.playerId ?? null}::uuid as "isHost",
-      coalesce(json_agg(json_build_object('id', p.id, 'name', p.display_name, 'avatar', p.avatar_key,
-        'role', m.role, 'ready', m.ready, 'status', m.status, 'teamId', m.team_id,
-        'teamName', t.name, 'teamColor', t.colour_key) order by m.joined_at)
-        filter (where m.id is not null and m.status in ('active','pending')), '[]'::json) as players
-    from public.rooms r
-    left join public.room_members m on m.room_id = r.id
-    left join public.profiles p on p.id = m.player_id
-    left join public.teams t on t.id = m.team_id
-    where r.code = ${code} and r.expires_at > now()
-    group by r.id
-  `;
-  if (!room)
-    return Response.json(
-      { error: "Room not found or expired." },
-      { status: 404 },
-    );
-  const isMember =
-    guest &&
-    room.players.some(
-      (player: { id: string; status: string }) =>
-        player.id === guest.playerId && player.status === "active",
-    );
-  if (!isMember && room.visibility !== "public")
-    return Response.json(
-      { error: "Join this room to see its players." },
-      { status: 403 },
-    );
-  if (
-    !isMember &&
-    guest &&
-    room.players.some(
-      (player: { id: string; status: string }) =>
-        player.id === guest.playerId && player.status === "pending",
-    )
-  ) {
-    return Response.json(
-      {
-        pending: true,
-        room: { code: room.code, status: room.status },
-        playerId: guest.playerId,
-      },
+      { room: safeRoom, playerId: guest?.playerId ?? null },
       { headers: { "Cache-Control": "no-store" } },
     );
+  } catch (error) {
+    console.error("Room GET failed", error);
+    return Response.json(
+      { error: "Room service is temporarily unavailable. Please try again." },
+      { status: 503 },
+    );
   }
-  const safeRoom =
-    isMember || (guest && room.host_player_id === guest.playerId)
-      ? room
-      : {
-          code: room.code,
-          gameSection: room.gameSection,
-          status: room.status,
-          maxPlayers: room.maxPlayers,
-          players: [],
-        };
-  return Response.json(
-    { room: safeRoom, playerId: guest?.playerId ?? null },
-    { headers: { "Cache-Control": "no-store" } },
-  );
 }
 
 export async function POST(request: Request, context: Context) {

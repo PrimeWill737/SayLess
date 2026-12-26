@@ -34,11 +34,12 @@ async function lookupCode(context: Context) {
 }
 
 export async function GET(_request: Request, context: Context) {
-  if (!sql)
-    return Response.json(
-      { error: "Game service is not configured." },
-      { status: 503 },
-    );
+  try {
+    if (!sql)
+      return Response.json(
+        { error: "Game service is not configured." },
+        { status: 503 },
+      );
   const guest = await getCurrentGuest();
   if (!guest)
     return Response.json(
@@ -156,6 +157,13 @@ export async function GET(_request: Request, context: Context) {
     },
     { headers: { "Cache-Control": "no-store" } },
   );
+  } catch (error) {
+    console.error("Game GET failed", error);
+    return Response.json(
+      { error: "Game service is temporarily unavailable. Please try again." },
+      { status: 503 },
+    );
+  }
 }
 
 export async function PATCH(request: Request, context: Context) {

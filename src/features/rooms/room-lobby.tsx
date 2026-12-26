@@ -6,6 +6,7 @@ import { ReportControl } from "@/features/rooms/report-control";
 import { PageSkeleton } from "@/components/loaders";
 import { Icon } from "@/components/icon";
 import { computeTotalTurns } from "@/features/game-engine/rules";
+import { readJsonSafe } from "@/lib/http/read-json";
 
 type Player = {
   id: string;
@@ -45,7 +46,16 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     const response = await fetch(`/api/rooms/${roomCode}`, {
       cache: "no-store",
     });
-    const data = await response.json();
+    const data = await readJsonSafe<{
+      room: Room;
+      playerId: string | null;
+      pending?: boolean;
+      error?: string;
+    }>(response);
+    if (!data)
+      throw new Error(
+        "Room service returned an empty response. Retrying…",
+      );
     if (!response.ok)
       throw new Error(data.error ?? "Could not load this room.");
     if (data.pending)
@@ -89,9 +99,9 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const data = await response.json();
+      const data = await readJsonSafe<{ error?: string }>(response);
       if (!response.ok)
-        throw new Error(data.error ?? "That action did not work.");
+        throw new Error(data?.error ?? "That action did not work.");
       await refresh();
     } catch (cause) {
       setError(
