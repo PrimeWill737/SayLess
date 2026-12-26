@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { PlayRoom } from "@/features/rooms/play-room";
 import { ReportControl } from "@/features/rooms/report-control";
-import { PageSkeleton } from "@/components/loaders";
+import { FancyLoader, PageSkeleton } from "@/components/loaders";
 import { Icon } from "@/components/icon";
 import { computeTotalTurns } from "@/features/game-engine/rules";
 import { readJsonSafe } from "@/lib/http/read-json";
@@ -44,6 +44,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [working, setWorking] = useState(false);
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [countdownUntil, setCountdownUntil] = useState<number | null>(null);
   const [countdownNow, setCountdownNow] = useState(() => Date.now());
 
@@ -160,6 +161,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
 
   async function action(body: Record<string, unknown>) {
     setWorking(true);
+    setPendingAction(typeof body.action === "string" ? body.action : null);
     setError("");
     const isStart = body.action === "start";
     if (isStart) {
@@ -184,6 +186,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
       );
     } finally {
       setWorking(false);
+      setPendingAction(null);
     }
   }
 
@@ -406,7 +409,16 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
             disabled={working || room.status !== "lobby"}
             onClick={() => void action({ action: "ready", ready: !me?.ready })}
           >
-            {me?.ready ? "Not ready" : "I’m ready"}
+            {pendingAction === "ready" ? (
+              <>
+                Updating
+                <FancyLoader />
+              </>
+            ) : me?.ready ? (
+              "Not ready"
+            ) : (
+              "I’m ready"
+            )}
           </button>
         )}
         {room.isHost && room.status === "lobby" && (

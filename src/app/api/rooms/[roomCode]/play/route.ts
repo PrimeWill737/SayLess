@@ -29,6 +29,19 @@ const actionSchema = z
       });
   });
 
+function normalizeStringArray(value: unknown): string[] | null {
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed.map(String);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 async function lookupCode(context: Context) {
   const { roomCode } = await context.params;
   const code = normalizeRoomCode(roomCode);
@@ -270,17 +283,19 @@ async function fetchPlayState(
     });
   }
   if (questionRow) {
+    const normalizedChoices = normalizeStringArray(questionRow.choices);
+    const normalizedClues = normalizeStringArray(questionRow.clues);
     question = {
       id: questionRow.id,
       mode: questionRow.mode,
       prompt: questionRow.prompt,
-      choices: questionRow.choices,
+      choices: normalizedChoices,
       clues:
-        questionRow.mode === "guess_sermon" && Array.isArray(questionRow.clues)
-          ? questionRow.clues.slice(
+        questionRow.mode === "guess_sermon" && normalizedClues
+          ? normalizedClues.slice(
               0,
               Math.min(
-                questionRow.clues.length,
+                normalizedClues.length,
                 Math.floor(
                   Math.max(
                     0,
@@ -289,9 +304,9 @@ async function fetchPlayState(
                 ) + 1,
               ),
             )
-          : questionRow.clues,
+          : normalizedClues,
       ...(questionRow.mode === "message_taboo" && isDescriber
-        ? { forbiddenWords: questionRow.choices }
+        ? { forbiddenWords: normalizedChoices ?? [] }
         : {}),
       ...(questionRow.mode === "message_taboo" && isDescriber
         ? { answer: questionRow.answer }
@@ -312,25 +327,44 @@ async function fetchPlayState(
   const answers =
     game.status === "results"
       ? await sql`
-          select distinct on (content_id)
-            content_id as id, mode, prompt, answer, explanation, clues
+          select id, mode, prompt, answer, explanation, clues
           from (
-            select c.id::text as content_id, 'classic'::text as mode,
-              c.target_word as prompt, c.target_word as answer,
-              null::text as explanation, null::jsonb as clues,
-              e.created_at
-            from public.game_events e
-            join public.taboo_cards c on c.id=(e.payload->>'cardId')::uuid
-            where e.game_id=${game.id} and e.payload ? 'cardId'
-            union all
-            select q.id::text as content_id, q.mode, q.prompt,
-              q.canonical_answer as answer, q.explanation, q.clues,
-              e.created_at
-            from public.game_events e
-            join public.message_questions q on q.id=(e.payload->>'questionId')::uuid
-            where e.game_id=${game.id} and e.payload ? 'questionId'
-          ) played
-          order by content_id, created_at
+            select distinct on (content_id)
+              content_id as id, mode, prompt, answer, explanation, clues, created_at
+            from (
+              select c.id::text as content_id, 'classic'::text as mode,
+                c.target_word as prompt, c.target_word as answer,
+                null::text as explanation, null::jsonb as clues,
+                e.created_at
+              from public.game_events e
+              join public.taboo_cards c on c.id=(e.payload->>'cardId')::uuid
+              where e.game_id=${game.id} and nullif(e.payload->>'cardId','') is not null
+              union all
+              select q.id::text as content_id, q.mode, q.prompt,
+                q.canonical_answer as answer, q.explanation, q.clues,
+                e.created_at
+              from public.game_events e
+              join public.message_questions q on q.id=(e.payload->>'questionId')::uuid
+              where e.game_id=${game.id} and nullif(e.payload->>'questionId','') is not null
+              union all
+              select c.id::text as content_id, 'classic'::text as mode,
+                c.target_word as prompt, c.target_word as answer,
+                null::text as explanation, null::jsonb as clues,
+                rd.started_at as created_at
+              from public.rounds rd
+              join public.taboo_cards c on c.id=(rd.settings->>'cardId')::uuid
+              where rd.game_id=${game.id} and nullif(rd.settings->>'cardId','') is not null
+              union all
+              select q.id::text as content_id, q.mode, q.prompt,
+                q.canonical_answer as answer, q.explanation, q.clues,
+                rd.started_at as created_at
+              from public.rounds rd
+              join public.message_questions q on q.id=(rd.settings->>'questionId')::uuid
+              where rd.game_id=${game.id} and nullif(rd.settings->>'questionId','') is not null
+            ) played
+            order by content_id, created_at
+          ) deduped
+          order by created_at
         `
       : [];
   return {

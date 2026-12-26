@@ -985,8 +985,8 @@ async function main() {
               review_status, reviewed_by, published_at, active, bible_reference, bible_translation
             ) values (
               ${q.mode}, ${q.prompt},
-              ${q.choices.length ? JSON.stringify(q.choices) : null}::jsonb,
-              ${q.clues.length ? JSON.stringify(q.clues) : null}::jsonb,
+              ${q.choices.length ? sql.json(q.choices) : null},
+              ${q.clues.length ? sql.json(q.clues) : null},
               ${q.answer}, ${q.acceptedAnswers},
               ${q.explanation}, ${q.difficulty}, 'en', ${q.sourceLocator},
               'approved', 'published', ${admin.id}, now(), true,
