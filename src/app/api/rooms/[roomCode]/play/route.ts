@@ -40,130 +40,136 @@ export async function GET(_request: Request, context: Context) {
         { error: "Game service is not configured." },
         { status: 503 },
       );
-  const guest = await getCurrentGuest();
-  if (!guest)
-    return Response.json(
-      { error: "Join this game to continue." },
-      { status: 401 },
+    const guest = await getCurrentGuest();
+    if (!guest)
+      return Response.json(
+        { error: "Join this game to continue." },
+        { status: 401 },
+      );
+    const code = await lookupCode(context);
+    if (!code)
+      return Response.json({ error: "Room not found." }, { status: 404 });
+    const [game] =
+      await sql`select g.id, g.mode, g.status, g.current_round as "currentRound", g.settings, r.id as "roomId", r.status as "roomStatus" from public.games g join public.rooms r on r.id = g.room_id join public.room_members m on m.room_id = r.id and m.player_id = ${guest.playerId} and m.status = 'active' where r.code = ${code} order by g.created_at desc limit 1`;
+    if (!game)
+      return Response.json(
+        { error: "No game is running in this room." },
+        { status: 404 },
+      );
+    const [turn] =
+      await sql`select t.id, t.team_id as "teamId", t.active_player_id as "activePlayerId", t.started_at as "startedAt", t.ends_at as "endsAt", t.status, rd.id as "roundId", rd.mode as "roundMode", rd.settings->>'cardId' as "cardId", rd.settings->>'questionId' as "questionId", p.display_name as "activePlayerName", tm.name as "teamName" from public.turns t join public.rounds rd on rd.id=t.round_id join public.profiles p on p.id=t.active_player_id join public.teams tm on tm.id=t.team_id where rd.game_id=${game.id} order by t.turn_order desc limit 1`;
+    const gameSettings =
+      typeof game.settings === "string"
+        ? JSON.parse(game.settings)
+        : game.settings;
+    const [scoreRows, players] = await Promise.all([
+      sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`,
+      sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`,
+    ]);
+    const caller = players.find((p) => p.id === guest.playerId);
+    const isOpposingTeam = Boolean(
+      turn && caller?.teamId && caller.teamId !== turn.teamId,
     );
-  const code = await lookupCode(context);
-  if (!code)
-    return Response.json({ error: "Room not found." }, { status: 404 });
-  const [game] =
-    await sql`select g.id, g.mode, g.status, g.current_round as "currentRound", g.settings, r.id as "roomId", r.status as "roomStatus" from public.games g join public.rooms r on r.id = g.room_id join public.room_members m on m.room_id = r.id and m.player_id = ${guest.playerId} and m.status = 'active' where r.code = ${code} order by g.created_at desc limit 1`;
-  if (!game)
+    let card = null;
+    let question: Record<string, unknown> | null = null;
+    if (
+      turn?.roundMode === "classic" &&
+      (turn.activePlayerId === guest.playerId || isOpposingTeam)
+    ) {
+      card = await sql.begin(async (tx) => {
+        const [round] =
+          await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;
+        if (!round) return null;
+        let cardId = round.cardId as string | null;
+        let [row] = cardId
+          ? await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`
+          : [undefined];
+        if (!row) {
+          const [replacement] =
+            await tx`select id from public.taboo_cards where status='published' order by random() limit 1`;
+          if (!replacement) return null;
+          cardId = replacement.id as string;
+          await tx`update public.rounds
+          set settings = jsonb_set(
+            case when jsonb_typeof(settings) = 'object' then settings else '{}'::jsonb end,
+            '{cardId}', to_jsonb(${cardId}::text), true
+          )
+          where id = ${round.id}`;
+          [row] =
+            await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`;
+        }
+        return row ?? null;
+      });
+    }
+    if (turn?.questionId) {
+      const [row] =
+        await sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`;
+      if (row)
+        question = {
+          id: row.id,
+          mode: row.mode,
+          prompt: row.prompt,
+          choices: row.choices,
+          clues:
+            row.mode === "guess_sermon" && Array.isArray(row.clues)
+              ? row.clues.slice(
+                  0,
+                  Math.min(
+                    row.clues.length,
+                    Math.floor(
+                      Math.max(
+                        0,
+                        (Date.now() - new Date(turn.startedAt).getTime()) /
+                          1000,
+                      ) / 15,
+                    ) + 1,
+                  ),
+                )
+              : row.clues,
+          ...(row.mode === "message_taboo" &&
+          turn.activePlayerId === guest.playerId
+            ? { forbiddenWords: row.choices }
+            : {}),
+          ...(row.mode === "message_taboo" &&
+          turn.activePlayerId === guest.playerId
+            ? { answer: row.answer }
+            : {}),
+          ...(game.status === "results"
+            ? { answer: row.answer, explanation: row.explanation }
+            : {}),
+        };
+    }
     return Response.json(
-      { error: "No game is running in this room." },
-      { status: 404 },
-    );
-  const [turn] =
-    await sql`select t.id, t.team_id as "teamId", t.active_player_id as "activePlayerId", t.started_at as "startedAt", t.ends_at as "endsAt", t.status, rd.id as "roundId", rd.mode as "roundMode", rd.settings->>'cardId' as "cardId", rd.settings->>'questionId' as "questionId", p.display_name as "activePlayerName", tm.name as "teamName" from public.turns t join public.rounds rd on rd.id=t.round_id join public.profiles p on p.id=t.active_player_id join public.teams tm on tm.id=t.team_id where rd.game_id=${game.id} order by t.turn_order desc limit 1`;
-  const gameSettings =
-    typeof game.settings === "string"
-      ? JSON.parse(game.settings)
-      : game.settings;
-  const [scoreRows, players] = await Promise.all([
-    sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`,
-    sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`,
-  ]);
-  const caller = players.find((p) => p.id === guest.playerId);
-  const isOpposingTeam = Boolean(
-    turn && caller?.teamId && caller.teamId !== turn.teamId,
-  );
-  let card = null;
-  let question: Record<string, unknown> | null = null;
-  if (
-    turn?.roundMode === "classic" &&
-    (turn.activePlayerId === guest.playerId || isOpposingTeam)
-  ) {
-    card = await sql.begin(async (tx) => {
-      const [round] =
-        await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;
-      if (!round) return null;
-      let cardId = round.cardId as string | null;
-      let [row] = cardId
-        ? await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`
-        : [undefined];
-      if (!row) {
-        const [replacement] =
-          await tx`select id from public.taboo_cards where status='published' order by random() limit 1`;
-        if (!replacement) return null;
-        cardId = replacement.id as string;
-        await tx`update public.rounds set settings=jsonb_set(settings,'{cardId}',to_jsonb(${cardId}::text),true) where id=${round.id}`;
-        [row] =
-          await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`;
-      }
-      return row ?? null;
-    });
-  }
-  if (turn?.questionId) {
-    const [row] =
-      await sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`;
-    if (row)
-      question = {
-        id: row.id,
-        mode: row.mode,
-        prompt: row.prompt,
-        choices: row.choices,
-        clues:
-          row.mode === "guess_sermon" && Array.isArray(row.clues)
-            ? row.clues.slice(
-                0,
-                Math.min(
-                  row.clues.length,
-                  Math.floor(
-                    Math.max(
-                      0,
-                      (Date.now() - new Date(turn.startedAt).getTime()) / 1000,
-                    ) / 15,
-                  ) + 1,
-                ),
-              )
-            : row.clues,
-        ...(row.mode === "message_taboo" &&
-        turn.activePlayerId === guest.playerId
-          ? { forbiddenWords: row.choices }
-          : {}),
-        ...(row.mode === "message_taboo" &&
-        turn.activePlayerId === guest.playerId
-          ? { answer: row.answer }
-          : {}),
-        ...(game.status === "results"
-          ? { answer: row.answer, explanation: row.explanation }
-          : {}),
-      };
-  }
-  return Response.json(
-    {
-      game: {
-        id: game.id,
-        mode: turn?.roundMode ?? game.mode,
-        playlistMode: game.mode,
-        status: game.status,
-        currentRound: game.currentRound,
-        maxRounds: gameSettings?.maxRounds ?? 0,
+      {
+        game: {
+          id: game.id,
+          mode: turn?.roundMode ?? game.mode,
+          playlistMode: game.mode,
+          status: game.status,
+          currentRound: game.currentRound,
+          maxRounds: gameSettings?.maxRounds ?? 0,
+        },
+        turn: turn
+          ? {
+              id: turn.id,
+              teamId: turn.teamId,
+              teamName: turn.teamName,
+              activePlayerId: turn.activePlayerId,
+              activePlayerName: turn.activePlayerName,
+              startedAt: turn.startedAt,
+              endsAt: turn.endsAt,
+              status: turn.status,
+              isDescriber: turn.activePlayerId === guest.playerId,
+            }
+          : null,
+        card,
+        question,
+        scores: scoreRows,
+        players,
+        playerId: guest.playerId,
       },
-      turn: turn
-        ? {
-            id: turn.id,
-            teamId: turn.teamId,
-            teamName: turn.teamName,
-            activePlayerId: turn.activePlayerId,
-            activePlayerName: turn.activePlayerName,
-            startedAt: turn.startedAt,
-            endsAt: turn.endsAt,
-            status: turn.status,
-            isDescriber: turn.activePlayerId === guest.playerId,
-          }
-        : null,
-      card,
-      question,
-      scores: scoreRows,
-      players,
-      playerId: guest.playerId,
-    },
-    { headers: { "Cache-Control": "no-store" } },
-  );
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch (error) {
     console.error("Game GET failed", error);
     return Response.json(

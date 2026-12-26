@@ -69,9 +69,7 @@ export function PlayRoom({
     });
     const next = await readJsonSafe<GameData & { error?: string }>(response);
     if (!next)
-      throw new Error(
-        "Game service returned an empty response. Please retry.",
-      );
+      throw new Error("Game service returned an empty response. Please retry.");
     if (!response.ok)
       throw new Error(next.error ?? "Could not load game state.");
     setData(next);
@@ -84,26 +82,34 @@ export function PlayRoom({
 
   useEffect(() => {
     let alive = true;
+    let stopped = false;
+    let stream: EventSource | null = null;
+    let timer: number | undefined;
     const poll = async () => {
+      if (stopped) return;
       try {
         await refresh();
       } catch (cause) {
-        if (alive)
+        if (alive) {
+          stopped = true;
+          stream?.close();
+          if (timer !== undefined) window.clearInterval(timer);
           setError(
             cause instanceof Error ? cause.message : "Connection interrupted.",
           );
+        }
       }
     };
     void poll();
-    const stream = new EventSource(`/api/rooms/${roomCode}/events`);
+    stream = new EventSource(`/api/rooms/${roomCode}/events`);
     const onRoomEvent = () => void poll();
     stream.addEventListener("room", onRoomEvent);
-    const timer = window.setInterval(() => void poll(), 15000);
+    timer = window.setInterval(() => void poll(), 15000);
     return () => {
       alive = false;
-      stream.removeEventListener("room", onRoomEvent);
-      stream.close();
-      window.clearInterval(timer);
+      stream?.removeEventListener("room", onRoomEvent);
+      stream?.close();
+      if (timer !== undefined) window.clearInterval(timer);
     };
   }, [refresh, roomCode]);
 
@@ -202,16 +208,7 @@ export function PlayRoom({
         <button
           type="button"
           className="button button-dark"
-          onClick={() => {
-            setError("");
-            void refresh().catch((cause) =>
-              setError(
-                cause instanceof Error
-                  ? cause.message
-                  : "Could not load game state.",
-              ),
-            );
-          }}
+          onClick={() => window.location.reload()}
         >
           Retry
         </button>

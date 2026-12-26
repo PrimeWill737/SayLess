@@ -26,11 +26,13 @@ type Room = {
   joinPolicy: string;
   visibility: string;
   maxPlayers: number;
-  settings?: {
-    turnSeconds?: number;
-    targetScore?: number;
-    totalTurns?: number;
-  } | string;
+  settings?:
+    | {
+        turnSeconds?: number;
+        targetScore?: number;
+        totalTurns?: number;
+      }
+    | string;
   isHost: boolean;
   players: Player[];
 };
@@ -55,9 +57,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
       error?: string;
     }>(response);
     if (!data)
-      throw new Error(
-        "Room service returned an empty response. Retrying…",
-      );
+      throw new Error("Room service returned an empty response. Retrying…");
     if (!response.ok)
       throw new Error(data.error ?? "Could not load this room.");
     if (data.pending)
@@ -69,28 +69,47 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
 
   useEffect(() => {
     let alive = true;
+    let stopped = false;
+    let stream: EventSource | null = null;
+    let timer: number | undefined;
     const load = async () => {
+      if (stopped) return;
       try {
         await refresh();
       } catch (cause) {
-        if (alive)
+        if (alive) {
+          stopped = true;
+          stream?.close();
+          if (timer !== undefined) window.clearInterval(timer);
           setError(
             cause instanceof Error ? cause.message : "Room connection lost.",
           );
+        }
       }
     };
     void load();
-    const stream = new EventSource(`/api/rooms/${roomCode}/events`);
+    stream = new EventSource(`/api/rooms/${roomCode}/events`);
     const onRoomEvent = () => void load();
     stream.addEventListener("room", onRoomEvent);
-    const timer = window.setInterval(() => void load(), 15000);
+    timer = window.setInterval(() => void load(), 15000);
     return () => {
       alive = false;
-      stream.removeEventListener("room", onRoomEvent);
-      stream.close();
-      window.clearInterval(timer);
+      stream?.removeEventListener("room", onRoomEvent);
+      stream?.close();
+      if (timer !== undefined) window.clearInterval(timer);
     };
   }, [refresh, roomCode]);
+
+  async function retryLoad() {
+    setError("");
+    try {
+      await refresh();
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : "Room connection lost.",
+      );
+    }
+  }
 
   useEffect(() => {
     if (!countdownUntil) return;
@@ -143,9 +162,13 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     return (
       <section className="room-panel">
         <p role="alert">{error}</p>
-        <a className="button button-dark" href="/join">
-          Join with a different code
-        </a>
+        <button
+          className="button button-dark"
+          type="button"
+          onClick={() => void retryLoad()}
+        >
+          Retry
+        </button>
       </section>
     );
   if (!room)
