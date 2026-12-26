@@ -67,10 +67,26 @@ export async function GET(_request: Request, context: Context) {
   ]);
   let card = null;
   let question: Record<string, unknown> | null = null;
-  if (turn?.cardId && turn.activePlayerId === guest.playerId) {
-    const [row] =
-      await sql`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${turn.cardId}`;
-    card = row ?? null;
+  if (turn?.roundMode === "classic" && turn.activePlayerId === guest.playerId) {
+    card = await sql.begin(async (tx) => {
+      const [round] =
+        await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;
+      if (!round) return null;
+      let cardId = round.cardId as string | null;
+      let [row] = cardId
+        ? await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`
+        : [undefined];
+      if (!row) {
+        const [replacement] =
+          await tx`select id from public.taboo_cards where status='published' order by random() limit 1`;
+        if (!replacement) return null;
+        cardId = replacement.id as string;
+        await tx`update public.rounds set settings=jsonb_set(settings,'{cardId}',to_jsonb(${cardId}::text),true) where id=${round.id}`;
+        [row] =
+          await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`;
+      }
+      return row ?? null;
+    });
   }
   if (turn?.questionId) {
     const [row] =
@@ -172,14 +188,24 @@ export async function PATCH(request: Request, context: Context) {
         await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and t.status='active' order by t.turn_order desc limit 1 for update of t`;
       if (!turn) return { error: "There is no active turn.", httpStatus: 409 };
       const timedOut = new Date(turn.ends_at).getTime() <= Date.now();
-      if (turn.active_player_id !== guest.playerId && !timedOut)
+      const activeMode =
+        game.mode === "sermon_battles" ? turn.round_mode : game.mode;
+      const [actor] =
+        await tx`select team_id from public.room_members where room_id=${game.room_id} and player_id=${guest.playerId} and status='active'`;
+      const opponentTabooCall =
+        input.action === "forbidden" &&
+        activeMode === "classic" &&
+        actor?.team_id !== turn.team_id;
+      if (
+        turn.active_player_id !== guest.playerId &&
+        !timedOut &&
+        !opponentTabooCall
+      )
         return {
           error: "Only the active describer can record this turn.",
           httpStatus: 403,
         };
       const effectiveAction = timedOut ? "skip" : input.action;
-      const activeMode =
-        game.mode === "sermon_battles" ? turn.round_mode : game.mode;
       let answerCorrect = false;
       if (activeMode !== "classic") {
         if (activeMode === "message_taboo") {
@@ -245,6 +271,12 @@ export async function PATCH(request: Request, context: Context) {
                   ? 20
                   : 20;
         await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${points},'correct',${event.id})`;
+      } else if (effectiveAction === "forbidden" && activeMode === "classic") {
+        await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},-1,'forbidden',${event.id})`;
+        if (opponentTabooCall) {
+          await notifyRoom(tx, game.room_id, "TABOO_CALLED");
+          return { ok: true, penalized: true };
+        }
       }
       await tx`update public.turns set status='ended' where id=${turn.id}`;
       await tx`update public.rounds set status='ended',ended_at=now() where id=${turn.round_id}`;

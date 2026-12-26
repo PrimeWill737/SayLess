@@ -15,6 +15,7 @@ type GameData = {
   };
   turn: {
     id: string;
+    teamId: string;
     teamName: string;
     activePlayerId: string;
     activePlayerName: string;
@@ -109,6 +110,16 @@ export function PlayRoom({
         Math.ceil((new Date(data.turn.endsAt).getTime() - clock) / 1000),
       )
     : 0;
+  const currentPlayer = data?.players.find(
+    (player) => player.id === data.playerId,
+  );
+  const canCallTaboo = Boolean(
+    data?.game.mode === "classic" &&
+    data.turn &&
+    !data.turn.isDescriber &&
+    currentPlayer &&
+    currentPlayer.teamId !== data.turn.teamId,
+  );
 
   const submit = useCallback(
     async (
@@ -118,7 +129,9 @@ export function PlayRoom({
       if (
         busy ||
         !data?.turn ||
-        (!data.turn.isDescriber && !(action === "skip" && secondsLeft === 0))
+        (!data.turn.isDescriber &&
+          !(action === "skip" && secondsLeft === 0) &&
+          !(action === "forbidden" && canCallTaboo))
       )
         return;
       setBusy(true);
@@ -145,7 +158,7 @@ export function PlayRoom({
         setBusy(false);
       }
     },
-    [busy, data, refresh, roomCode, secondsLeft],
+    [busy, canCallTaboo, data, refresh, roomCode, secondsLeft],
   );
 
   useEffect(() => {
@@ -343,7 +356,7 @@ export function PlayRoom({
         </div>
       ) : data.turn?.isDescriber ? (
         <div className="waiting-word-card">
-          <p>Your card did not load yet.</p>
+          <p>Your card is being loaded. Try again in a moment.</p>
           <button
             type="button"
             className="button button-outline"
@@ -428,25 +441,37 @@ export function PlayRoom({
         <div className="game-actions">
           <button
             className="button button-dark"
-            disabled={busy}
+            disabled={busy || !data.card}
             onClick={() => void submit("correct")}
           >
             Correct +1
           </button>
           <button
             className="button button-outline"
-            disabled={busy}
+            disabled={busy || !data.card}
             onClick={() => void submit("skip")}
           >
             Skip
           </button>
           <button
             className="button button-outline"
-            disabled={busy}
+            disabled={busy || !data.card}
             onClick={() => void submit("forbidden")}
           >
             Forbidden word
           </button>
+        </div>
+      )}
+      {canCallTaboo && (
+        <div className="game-actions opponent-actions">
+          <button
+            className="button button-outline"
+            disabled={busy || secondsLeft === 0}
+            onClick={() => void submit("forbidden")}
+          >
+            TABOO (-1 point)
+          </button>
+          <span>Tap if the active player says a forbidden word.</span>
         </div>
       )}
       {error && (
