@@ -69,7 +69,8 @@ async function fetchPlayState(
                  coalesce(cat.name, 'General') as category
           from public.taboo_cards c
           left join public.taboo_categories cat on cat.id = c.category_id
-          where c.status = 'published' and c.id <> ${turn.cardId}::uuid
+          where c.status = 'published'
+            and (${turn.cardId ?? null}::uuid is null or c.id <> ${turn.cardId ?? null}::uuid)
           order by random() limit 10
         `
       : Promise.resolve([]);
@@ -88,7 +89,7 @@ async function fetchPlayState(
                  clues
           from public.message_questions
           where mode = ${turn.roundMode} and active = true and review_status = 'published'
-            and id <> ${turn.questionId}::uuid
+            and (${turn.questionId ?? null}::uuid is null or id <> ${turn.questionId ?? null}::uuid)
           order by random() limit 10
         `
       : Promise.resolve([]);
