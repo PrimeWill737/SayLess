@@ -24,6 +24,13 @@ const createRoomSchema = z.object({
   maxPlayers: z.number().int().min(2).max(100).default(100),
   turnSeconds: z.number().int().min(30).max(180).default(60),
   targetScore: z.number().int().min(3).max(30).default(10),
+  totalTurns: z
+    .number()
+    .int()
+    .refine((v) => v === 0 || (v >= 5 && v <= 50), {
+      message: "Total turns must be Auto (0) or between 5 and 50.",
+    })
+    .default(0),
 });
 
 function makeCode() {
@@ -87,6 +94,7 @@ export async function POST(request: Request) {
     const settingsJson = JSON.stringify({
       turnSeconds: input.turnSeconds,
       targetScore: input.targetScore,
+      totalTurns: input.totalTurns,
       messageMode:
         input.gameSection === "MESSAGE" &&
         input.battleMode === "sermon_battles"

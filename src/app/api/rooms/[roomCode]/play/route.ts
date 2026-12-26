@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { assertSameOrigin, getCurrentGuest } from "@/features/rooms/session";
 import {
+  computeTotalTurns,
   matchesAcceptedAnswer,
   normalizeRoomCode,
+  pickNextTurnPlayerIndex,
   sermonCluePoints,
 } from "@/features/game-engine/rules";
 import { sql } from "@/lib/db";
@@ -67,7 +69,7 @@ export async function GET(_request: Request, context: Context) {
   let question: Record<string, unknown> | null = null;
   if (turn?.cardId && turn.activePlayerId === guest.playerId) {
     const [row] =
-      await sql`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",cat.name as category from public.taboo_cards c join public.taboo_categories cat on cat.id=c.category_id where c.id=${turn.cardId}`;
+      await sql`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${turn.cardId}`;
     card = row ?? null;
   }
   if (turn?.questionId) {
@@ -255,7 +257,9 @@ export async function PATCH(request: Request, context: Context) {
           ? JSON.parse(game.settings)
           : game.settings;
       const targetScore = Number(settings?.targetScore) || 10;
-      const maxRounds = Number(settings?.maxRounds) || members.count;
+      const maxRounds =
+        Number(settings?.maxRounds) ||
+        computeTotalTurns(members.count, Number(settings?.totalTurns ?? 0));
       if (
         (game.mode !== "sermon_battles" &&
           Number(scores.max_score) >= targetScore) ||
@@ -268,12 +272,25 @@ export async function PATCH(request: Request, context: Context) {
         await notifyRoom(tx, game.room_id, "GAME_ENDED");
         return { ok: true, finished: true };
       }
-      const [nextPlayer] =
-        await tx`select p.player_id as id,p.team_id as "teamId" from public.room_members p where p.room_id=${game.room_id} and p.status='active' and p.team_id <> ${turn.team_id} order by p.joined_at offset ${Math.floor((Number(game.current_round) - 1) / 2)} limit 1`;
+      const opposingPlayers = await tx<{ id: string; teamId: string }[]>`
+        select p.player_id as id, p.team_id as "teamId"
+        from public.room_members p
+        where p.room_id = ${game.room_id} and p.status = 'active' and p.team_id <> ${turn.team_id}
+        order by p.joined_at
+      `;
+      const nextPlayer =
+        opposingPlayers.length > 0
+          ? opposingPlayers[
+              pickNextTurnPlayerIndex(
+                Number(game.current_round),
+                opposingPlayers.length,
+              )
+            ]
+          : undefined;
       const nextRoundNumber = Number(game.current_round) + 1;
       const nextMode =
         game.mode === "sermon_battles"
-          ? MESSAGE_MODES[nextRoundNumber - 1]
+          ? MESSAGE_MODES[(nextRoundNumber - 1) % MESSAGE_MODES.length]
           : activeMode;
       const [nextContent] =
         nextMode === "classic"

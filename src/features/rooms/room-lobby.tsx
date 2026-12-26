@@ -5,6 +5,7 @@ import { PlayRoom } from "@/features/rooms/play-room";
 import { ReportControl } from "@/features/rooms/report-control";
 import { PageSkeleton } from "@/components/loaders";
 import { Icon } from "@/components/icon";
+import { computeTotalTurns } from "@/features/game-engine/rules";
 
 type Player = {
   id: string;
@@ -24,6 +25,11 @@ type Room = {
   joinPolicy: string;
   visibility: string;
   maxPlayers: number;
+  settings?: {
+    turnSeconds?: number;
+    targetScore?: number;
+    totalTurns?: number;
+  } | string;
   isHost: boolean;
   players: Player[];
 };
@@ -123,6 +129,17 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
   const active = room.players.filter((player) => player.status === "active");
   const pending = room.players.filter((player) => player.status === "pending");
   const me = room.players.find((player) => player.id === playerId);
+  const parsedSettings =
+    typeof room.settings === "string"
+      ? (JSON.parse(room.settings) as {
+          turnSeconds?: number;
+          targetScore?: number;
+          totalTurns?: number;
+        })
+      : (room.settings ?? {});
+  const configuredTurns = Number(parsedSettings.totalTurns ?? 0);
+  const effectiveTurns = computeTotalTurns(active.length, configuredTurns);
+  const turnSeconds = Number(parsedSettings.turnSeconds ?? 60);
   if (room.status === "playing" || room.status === "results") {
     return <PlayRoom roomCode={roomCode} isHost={room.isHost} />;
   }
@@ -148,13 +165,63 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
       </div>
       <div className="room-presence">
         <span className="live-dot" /> {active.length} / {room.maxPlayers}{" "}
-        players ·{" "}
+        players · {effectiveTurns} turns · {turnSeconds}s each ·{" "}
         {room.status === "locked"
           ? "Room locked"
           : room.status === "lobby"
             ? "Waiting in lobby"
             : "Game in progress"}
       </div>
+      {room.isHost && ["lobby", "locked"].includes(room.status) && (
+        <div className="lobby-settings-bar">
+          <label>
+            TOTAL TURNS
+            <select
+              aria-label="Total turns"
+              value={String(configuredTurns)}
+              disabled={working}
+              onChange={(event) =>
+                void action({
+                  action: "update_settings",
+                  totalTurns: Number(event.target.value),
+                })
+              }
+            >
+              <option value="0">
+                Auto ({computeTotalTurns(active.length, 0)} turns for{" "}
+                {active.length} {active.length === 1 ? "player" : "players"})
+              </option>
+              <option value="5">5 turns (Best of 5)</option>
+              <option value="6">6 turns</option>
+              <option value="8">8 turns</option>
+              <option value="10">10 turns</option>
+              <option value="12">12 turns</option>
+              <option value="16">16 turns</option>
+              <option value="20">20 turns</option>
+            </select>
+          </label>
+          <label>
+            TURN LENGTH
+            <select
+              aria-label="Turn length"
+              value={String(turnSeconds)}
+              disabled={working}
+              onChange={(event) =>
+                void action({
+                  action: "update_settings",
+                  turnSeconds: Number(event.target.value),
+                })
+              }
+            >
+              <option value="30">30 seconds</option>
+              <option value="45">45 seconds</option>
+              <option value="60">60 seconds</option>
+              <option value="90">90 seconds</option>
+              <option value="120">2 minutes</option>
+            </select>
+          </label>
+        </div>
+      )}
       {error && (
         <p role="alert" className="form-error">
           {error}

@@ -57,6 +57,7 @@ export function PlayRoom({
   const [busy, setBusy] = useState(false);
   const [answerInput, setAnswerInput] = useState("");
   const timeoutSent = useRef(false);
+  const turnIdRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     const response = await fetch(`/api/rooms/${roomCode}/play`, {
@@ -66,9 +67,12 @@ export function PlayRoom({
     if (!response.ok)
       throw new Error(next.error ?? "Could not load game state.");
     setData(next);
-    if (next.turn?.id !== data?.turn?.id) timeoutSent.current = false;
+    if (next.turn?.id !== turnIdRef.current) {
+      turnIdRef.current = next.turn?.id ?? null;
+      timeoutSent.current = false;
+    }
     setError("");
-  }, [roomCode, data?.turn?.id]);
+  }, [roomCode]);
 
   useEffect(() => {
     let alive = true;
@@ -318,19 +322,35 @@ export function PlayRoom({
         </div>
       ) : data.turn?.isDescriber && data.card ? (
         <div className="active-word-card">
-          <small>{data.card.category}</small>
-          <h2>{data.card.targetWord}</h2>
-          <div className="forbidden-words">
-            {data.card.forbiddenWords.map((word) => (
-              <span key={word}>{word}</span>
-            ))}
+          <div className="active-word-card-header">
+            <small>{data.card.category}</small>
+            <h2>{data.card.targetWord}</h2>
           </div>
-          <p>Help your team guess the word. Avoid the words above.</p>
-          <ReportControl
-            roomCode={roomCode}
-            type="taboo_card"
-            targetId={data.card.id}
-          />
+          <div className="active-word-card-body">
+            <div className="dont-say-label">DON’T SAY</div>
+            <div className="forbidden-words">
+              {data.card.forbiddenWords.map((word) => (
+                <span key={word}>{word}</span>
+              ))}
+            </div>
+            <p>Help your team guess the word. Avoid the words above.</p>
+            <ReportControl
+              roomCode={roomCode}
+              type="taboo_card"
+              targetId={data.card.id}
+            />
+          </div>
+        </div>
+      ) : data.turn?.isDescriber ? (
+        <div className="waiting-word-card">
+          <p>Your card did not load yet.</p>
+          <button
+            type="button"
+            className="button button-outline"
+            onClick={() => void refresh()}
+          >
+            Reload card
+          </button>
         </div>
       ) : (
         <div className="waiting-word-card">

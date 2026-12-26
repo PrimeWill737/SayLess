@@ -1,6 +1,34 @@
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 100;
+export const MIN_GAME_TURNS = 5;
+export const MAX_GAME_TURNS = 50;
 export const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function computeTotalTurns(
+  playerCount: number,
+  configuredTurns?: number | null,
+): number {
+  if (
+    typeof configuredTurns === "number" &&
+    Number.isInteger(configuredTurns) &&
+    configuredTurns >= MIN_GAME_TURNS &&
+    configuredTurns <= MAX_GAME_TURNS
+  ) {
+    return configuredTurns;
+  }
+  const safePlayers = Number.isInteger(playerCount) ? playerCount : 0;
+  return Math.min(MAX_GAME_TURNS, Math.max(MIN_GAME_TURNS, safePlayers));
+}
+
+export function pickNextTurnPlayerIndex(
+  currentRound: number,
+  teamPlayerCount: number,
+): number {
+  if (!Number.isInteger(teamPlayerCount) || teamPlayerCount < 1) {
+    throw new RangeError("Team must have at least one active player");
+  }
+  return Math.floor(Math.max(0, currentRound) / 2) % teamPlayerCount;
+}
 
 export function generateRoomCode(
   random: () => number = Math.random,

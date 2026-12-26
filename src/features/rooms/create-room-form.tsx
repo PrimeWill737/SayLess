@@ -34,6 +34,7 @@ export function CreateRoomForm() {
           joinPolicy: formData.get("joinPolicy"),
           turnSeconds: Number(formData.get("turnSeconds")),
           targetScore: Number(formData.get("targetScore")),
+          totalTurns: Number(formData.get("totalTurns") ?? 0),
         }),
       });
       const data = await response.json();
@@ -132,6 +133,19 @@ export function CreateRoomForm() {
           </label>
         )}
       </div>
+      <label>
+        TOTAL TURNS
+        <select name="totalTurns" defaultValue="0">
+          <option value="0">Auto (at least 5, scales with players)</option>
+          <option value="5">5 turns (Best of 5)</option>
+          <option value="6">6 turns</option>
+          <option value="8">8 turns</option>
+          <option value="10">10 turns</option>
+          <option value="12">12 turns</option>
+          <option value="16">16 turns</option>
+          <option value="20">20 turns</option>
+        </select>
+      </label>
       <label>
         WHO CAN JOIN
         <select name="joinPolicy" defaultValue="open">

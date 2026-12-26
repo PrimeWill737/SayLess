@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { sql } from "@/lib/db";
-import { canJoinRoom, normalizeRoomCode } from "@/features/game-engine/rules";
+import {
+  canJoinRoom,
+  computeTotalTurns,
+  normalizeRoomCode,
+} from "@/features/game-engine/rules";
 import {
   assertSameOrigin,
   getCurrentGuest,
@@ -26,6 +30,16 @@ const updateSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("kick"), playerId: z.string().uuid() }),
   z.object({ action: z.literal("start") }),
   z.object({ action: z.literal("rematch") }),
+  z.object({
+    action: z.literal("update_settings"),
+    totalTurns: z
+      .number()
+      .int()
+      .refine((v) => v === 0 || (v >= 5 && v <= 50))
+      .optional(),
+    turnSeconds: z.number().int().min(30).max(180).optional(),
+    targetScore: z.number().int().min(3).max(30).optional(),
+  }),
 ]);
 
 async function roomCode(context: Context) {
@@ -267,6 +281,32 @@ export async function PATCH(request: Request, context: Context) {
         );
         return { ok: true };
       }
+      if (input.action === "update_settings") {
+        if (!["lobby", "locked"].includes(room.status))
+          return {
+            error: "Room settings are frozen after the game starts.",
+            status: 409,
+          };
+        const currentSettings =
+          typeof room.settings === "string"
+            ? JSON.parse(room.settings)
+            : (room.settings ?? {});
+        const nextSettings = {
+          ...currentSettings,
+          ...(input.totalTurns !== undefined
+            ? { totalTurns: input.totalTurns }
+            : {}),
+          ...(input.turnSeconds !== undefined
+            ? { turnSeconds: input.turnSeconds }
+            : {}),
+          ...(input.targetScore !== undefined
+            ? { targetScore: input.targetScore }
+            : {}),
+        };
+        await tx`update public.rooms set settings = ${JSON.stringify(nextSettings)}::jsonb where id = ${room.id}`;
+        await notifyRoom(tx, room.id, "SETTINGS_UPDATED");
+        return { ok: true, settings: nextSettings };
+      }
       if (input.action === "start") {
         if (room.status !== "lobby")
           return { error: "Unlock the room before starting.", status: 409 };
@@ -351,8 +391,15 @@ export async function PATCH(request: Request, context: Context) {
           30,
           Math.min(180, Number(settings?.turnSeconds) || 60),
         );
+        const totalTurns = computeTotalTurns(
+          players.count,
+          Number(settings?.totalTurns ?? 0),
+        );
+        const maxRounds = sermonBattles
+          ? Math.max(battleModes.length, totalTurns)
+          : totalTurns;
         const [game] =
-          await tx`insert into public.games (room_id, mode, status, current_round, settings, started_at) values (${room.id}, ${room.game_section === "TABOO" ? "classic" : messageMode}, 'playing', 1, ${JSON.stringify({ ...settings, maxRounds: sermonBattles ? battleModes.length : players.count })}::jsonb, now()) returning id`;
+          await tx`insert into public.games (room_id, mode, status, current_round, settings, started_at) values (${room.id}, ${room.game_section === "TABOO" ? "classic" : messageMode}, 'playing', 1, ${JSON.stringify({ ...settings, maxRounds })}::jsonb, now()) returning id`;
         const firstTeamPlayer = {
           player_id: activePlayer.player_id,
           team_id: teams.id,
