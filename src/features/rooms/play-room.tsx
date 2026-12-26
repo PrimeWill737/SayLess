@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { ReportControl } from "@/features/rooms/report-control";
 import { FancyLoader, PageSkeleton } from "@/components/loaders";
 import { readJsonSafe } from "@/lib/http/read-json";
@@ -76,6 +77,7 @@ export function PlayRoom({
   isHost: boolean;
   initialCountdownUntil?: number | null;
 }) {
+  const router = useRouter();
   const [data, setData] = useState<GameData | null>(null);
   const [error, setError] = useState("");
   const [clock, setClock] = useState(() => Date.now());
@@ -90,6 +92,9 @@ export function PlayRoom({
   const [servicePaused, setServicePaused] = useState(false);
   const pausedAtRef = useRef<number | null>(null);
   const pausedTurnIdRef = useRef<string | null>(null);
+  const [roomActionBusy, setRoomActionBusy] = useState<
+    "leave" | "end_game" | null
+  >(null);
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
   const shownPromptId = useRef<string | null>(null);
@@ -109,11 +114,17 @@ export function PlayRoom({
       const response = await fetch(url, {
         cache: "no-store",
       });
-      const next = await readJsonSafe<GameData & { error?: string }>(response);
+      const next = await readJsonSafe<
+        GameData & { error?: string; roomEnded?: boolean; removed?: boolean }
+      >(response);
       if (!next)
         throw new Error(
           "Game service returned an empty response. Please retry.",
         );
+      if (next.roomEnded || next.removed) {
+        router.replace("/");
+        return;
+      }
       if (!response.ok)
         throw new Error(next.error ?? "Could not load game state.");
       if (sequence !== refreshSequence.current) return;
@@ -167,7 +178,7 @@ export function PlayRoom({
       }
       setError("");
     },
-    [roomCode],
+    [roomCode, router],
   );
 
   useEffect(() => {
@@ -251,10 +262,10 @@ export function PlayRoom({
   }, [refresh, roomCode]);
 
   useEffect(() => {
-    if (servicePaused) return;
+    if (servicePaused || busy) return;
     const timer = window.setInterval(() => setClock(Date.now()), 250);
     return () => window.clearInterval(timer);
-  }, [servicePaused]);
+  }, [busy, servicePaused]);
   const promptId = data?.card?.id ?? data?.question?.id ?? null;
   useEffect(() => {
     if (!promptId || shownPromptId.current === promptId) return;
@@ -371,6 +382,35 @@ export function PlayRoom({
       }
     },
     [busy, canCallTaboo, data, refresh, roomCode, secondsLeft],
+  );
+
+  const handleRoomExit = useCallback(
+    async (action: "leave" | "end_game") => {
+      if (roomActionBusy) return;
+      setRoomActionBusy(action);
+      setError("");
+      try {
+        const response = await fetch(`/api/rooms/${roomCode}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        });
+        const resData = await readJsonSafe<{
+          error?: string;
+          left?: boolean;
+          ended?: boolean;
+        }>(response);
+        if (!response.ok)
+          throw new Error(resData?.error ?? "Could not update room.");
+        router.replace("/");
+      } catch (cause) {
+        setError(
+          cause instanceof Error ? cause.message : "Could not update room.",
+        );
+        setRoomActionBusy(null);
+      }
+    },
+    [roomActionBusy, roomCode, router],
   );
 
   useEffect(() => {
@@ -527,7 +567,7 @@ export function PlayRoom({
           aria-live="off"
         >
           {secondsLeft}
-          <small>{servicePaused ? "PAUSED" : "SEC"}</small>
+          <small>{servicePaused || busy ? "PAUSED" : "SEC"}</small>
         </div>
       </div>
       <div className="scoreboard">
@@ -823,6 +863,41 @@ export function PlayRoom({
           {error}
         </p>
       )}
+      <div className="room-actions">
+        {isHost ? (
+          <button
+            type="button"
+            className="quiet-action"
+            disabled={roomActionBusy !== null}
+            onClick={() => void handleRoomExit("end_game")}
+          >
+            {roomActionBusy === "end_game" ? (
+              <>
+                Ending game
+                <FancyLoader />
+              </>
+            ) : (
+              "End game"
+            )}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="quiet-action"
+            disabled={roomActionBusy !== null}
+            onClick={() => void handleRoomExit("leave")}
+          >
+            {roomActionBusy === "leave" ? (
+              <>
+                Leaving
+                <FancyLoader />
+              </>
+            ) : (
+              "Leave room"
+            )}
+          </button>
+        )}
+      </div>
       <p className="room-refresh-note">
         Game state is server-scored and refreshes automatically.
       </p>

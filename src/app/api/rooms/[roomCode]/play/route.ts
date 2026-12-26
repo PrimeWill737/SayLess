@@ -135,7 +135,18 @@ async function fetchPlayState(
       ) as "fetchedQuestionRow"
     from game_row
   `;
-  if (!snapshot?.game) return { notFound: true as const };
+  if (!snapshot?.game) {
+    const [roomState] = await sql`
+      select r.status as "roomStatus", m.status as "memberStatus"
+      from public.rooms r
+      left join public.room_members m on m.room_id = r.id and m.player_id = ${playerId}
+      where r.code = ${code}
+      limit 1
+    `;
+    if (roomState?.roomStatus === "ended") return { roomEnded: true as const };
+    if (roomState?.memberStatus === "removed") return { removed: true as const };
+    return { notFound: true as const };
+  }
 
   const game = snapshot.game as {
     id: string;
@@ -146,6 +157,9 @@ async function fetchPlayState(
     roomId: string;
     roomStatus: string;
   };
+  if (game.roomStatus === "ended" || game.status === "ended") {
+    return { roomEnded: true as const };
+  }
   const turn = snapshot.turn as {
     id: string;
     teamId: string;
@@ -430,10 +444,20 @@ export async function GET(request: Request, context: Context) {
         includePreloaded,
       }),
     );
-    if (!data || data.notFound)
+    if (!data || ("notFound" in data && data.notFound))
       return Response.json(
         { error: "No game is running in this room." },
         { status: 404 },
+      );
+    if ("roomEnded" in data && data.roomEnded)
+      return Response.json(
+        { roomEnded: true },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    if ("removed" in data && data.removed)
+      return Response.json(
+        { removed: true },
+        { headers: { "Cache-Control": "no-store" } },
       );
     return Response.json(data.payload, {
       headers: { "Cache-Control": "no-store" },
@@ -448,6 +472,7 @@ export async function GET(request: Request, context: Context) {
 }
 
 export async function PATCH(request: Request, context: Context) {
+  const patchStartedAt = Date.now();
   try {
     assertSameOrigin(request);
     if (!sql)
@@ -606,6 +631,13 @@ export async function PATCH(request: Request, context: Context) {
             ? { cardId: nextContent.id }
             : { questionId: nextContent.id };
         await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
+        const serverWaitMs = Math.min(
+          15_000,
+          Math.max(0, Date.now() - patchStartedAt),
+        );
+        if (serverWaitMs > 0) {
+          await tx`update public.turns set ends_at = ends_at + (${serverWaitMs} * interval '1 millisecond') where id=${turn.id}`;
+        }
         await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
         return {
           ok: true,
@@ -722,7 +754,15 @@ export async function PATCH(request: Request, context: Context) {
       console.error("Committed game action snapshot failed", stateError);
     }
     return Response.json(
-      { ...result, ...(!state || state.notFound ? {} : { state: state.payload }) },
+      {
+        ...result,
+        ...(!state ||
+        ("notFound" in state && state.notFound) ||
+        ("roomEnded" in state && state.roomEnded) ||
+        ("removed" in state && state.removed)
+          ? {}
+          : { state: state.payload }),
+      },
       {
       headers: { "Cache-Control": "no-store" },
       },

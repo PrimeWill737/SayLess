@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { PlayRoom } from "@/features/rooms/play-room";
 import { ReportControl } from "@/features/rooms/report-control";
 import { FancyLoader, PageSkeleton } from "@/components/loaders";
@@ -39,6 +40,7 @@ type Room = {
 };
 
 export function RoomLobby({ roomCode }: { roomCode: string }) {
+  const router = useRouter();
   const [room, setRoom] = useState<Room | null>(null);
   const [playerId, setPlayerId] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -56,10 +58,16 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
       room: Room;
       playerId: string | null;
       pending?: boolean;
+      roomEnded?: boolean;
+      removed?: boolean;
       error?: string;
     }>(response);
     if (!data)
       throw new Error("Room service returned an empty response. Retrying…");
+    if (data.roomEnded || data.removed) {
+      router.replace("/");
+      return;
+    }
     if (!response.ok) {
       const err = new Error(
         data.error ?? "Could not load this room.",
@@ -77,7 +85,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     setRoom(data.room);
     setPlayerId(data.playerId);
     setError("");
-  }, [roomCode]);
+  }, [roomCode, router]);
 
   useEffect(() => {
     let alive = true;
@@ -175,9 +183,17 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const data = await readJsonSafe<{ error?: string }>(response);
+      const data = await readJsonSafe<{
+        error?: string;
+        left?: boolean;
+        ended?: boolean;
+      }>(response);
       if (!response.ok)
         throw new Error(data?.error ?? "That action did not work.");
+      if (data?.left || data?.ended) {
+        router.replace("/");
+        return;
+      }
       await refresh();
     } catch (cause) {
       if (isStart) setCountdownUntil(null);
@@ -456,6 +472,40 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
                   : `All ${nonHostActive.length} players ready — click Start game to begin.`}
             </p>
           </>
+        )}
+        {!room.isHost && (
+          <button
+            className="quiet-action"
+            type="button"
+            disabled={working}
+            onClick={() => void action({ action: "leave" })}
+          >
+            {pendingAction === "leave" ? (
+              <>
+                Leaving
+                <FancyLoader />
+              </>
+            ) : (
+              "Leave room"
+            )}
+          </button>
+        )}
+        {room.isHost && (
+          <button
+            className="quiet-action"
+            type="button"
+            disabled={working}
+            onClick={() => void action({ action: "end_game" })}
+          >
+            {pendingAction === "end_game" ? (
+              <>
+                Ending game
+                <FancyLoader />
+              </>
+            ) : (
+              "End game"
+            )}
+          </button>
         )}
       </div>
       <p className="room-refresh-note">

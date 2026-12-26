@@ -30,6 +30,8 @@ const updateSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("kick"), playerId: z.string().uuid() }),
   z.object({ action: z.literal("start") }),
   z.object({ action: z.literal("rematch") }),
+  z.object({ action: z.literal("leave") }),
+  z.object({ action: z.literal("end_game") }),
   z.object({
     action: z.literal("update_settings"),
     totalTurns: z
@@ -76,7 +78,11 @@ export async function GET(_request: Request, context: Context) {
         coalesce(json_agg(json_build_object('id', p.id, 'name', p.display_name, 'avatar', p.avatar_key,
           'role', m.role, 'ready', m.ready, 'status', m.status, 'teamId', m.team_id,
           'teamName', t.name, 'teamColor', t.colour_key) order by m.joined_at)
-          filter (where m.id is not null and m.status in ('active','pending')), '[]'::json) as players
+          filter (where m.id is not null and m.status in ('active','pending')), '[]'::json) as players,
+        exists(
+          select 1 from public.room_members rm
+          where rm.room_id = r.id and rm.player_id = ${guest?.playerId ?? null}::uuid and rm.status = 'removed'
+        ) as "wasRemoved"
       from public.rooms r
       left join public.room_members m on m.room_id = r.id
       left join public.profiles p on p.id = m.player_id
@@ -89,6 +95,16 @@ export async function GET(_request: Request, context: Context) {
       return Response.json(
         { error: "Room not found or expired." },
         { status: 404 },
+      );
+    if (room.status === "ended")
+      return Response.json(
+        { roomEnded: true, error: "This room has ended." },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    if (room.wasRemoved)
+      return Response.json(
+        { removed: true, error: "You were removed from this room." },
+        { headers: { "Cache-Control": "no-store" } },
       );
     const isMember =
       guest &&
@@ -293,8 +309,105 @@ export async function PATCH(request: Request, context: Context) {
         await notifyRoom(tx, room.id, "PLAYER_READY_CHANGED");
         return { ok: true };
       }
+      if (input.action === "leave") {
+        if (room.host_player_id === guest.playerId)
+          return {
+            error: "Host cannot leave — use End game instead.",
+            status: 400,
+          };
+        await tx`update public.room_members set status = 'left', left_at = now(), ready = false where id = ${member.id}`;
+        const teamRows = await tx<{ id: string }[]>`
+          select id from public.teams where room_id = ${room.id} order by sort_order
+        `;
+        const activeMembers = await tx<{
+          id: string;
+          player_id: string;
+          team_id: string;
+          role: string;
+        }[]>`
+          select id, player_id, team_id, role
+          from public.room_members
+          where room_id = ${room.id} and status = 'active'
+          order by joined_at desc
+        `;
+        if (teamRows.length >= 2) {
+          const counts = teamRows.map((team) => ({
+            teamId: team.id,
+            members: activeMembers.filter((m) => m.team_id === team.id),
+          }));
+          const minCount = Math.min(...counts.map((c) => c.members.length));
+          if (minCount >= 1) {
+            for (const teamGroup of counts) {
+              const excess = teamGroup.members.length - minCount;
+              if (excess > 0) {
+                // Remove non-host players first (most recently joined) to balance teams equally.
+                const removable = [
+                  ...teamGroup.members.filter((m) => m.role !== "host"),
+                  ...teamGroup.members.filter((m) => m.role === "host"),
+                ].slice(0, excess);
+                for (const rem of removable) {
+                  await tx`update public.room_members set status = 'removed', left_at = now(), ready = false where id = ${rem.id}`;
+                }
+              }
+            }
+          } else if (room.status === "playing") {
+            await tx`update public.games set status = 'results', ended_at = coalesce(ended_at, now()) where room_id = ${room.id} and status = 'playing'`;
+            await tx`update public.rooms set status = 'results' where id = ${room.id}`;
+          }
+        }
+        if (room.status === "playing") {
+          const [activeTurn] = await tx<{
+            id: string;
+            team_id: string;
+            active_player_id: string;
+          }[]>`
+            select t.id, t.team_id, t.active_player_id
+            from public.turns t
+            join public.rounds rd on rd.id = t.round_id
+            join public.games g on g.id = rd.game_id
+            where g.room_id = ${room.id} and g.status = 'playing' and t.status = 'active'
+            order by t.turn_order desc
+            limit 1
+          `;
+          if (activeTurn) {
+            const [stillActive] = await tx`
+              select id from public.room_members
+              where room_id = ${room.id} and player_id = ${activeTurn.active_player_id} and status = 'active'
+            `;
+            if (!stillActive) {
+              const [replacement] = await tx<{ player_id: string }[]>`
+                select player_id from public.room_members
+                where room_id = ${room.id} and team_id = ${activeTurn.team_id} and status = 'active'
+                order by joined_at
+                limit 1
+              `;
+              if (replacement) {
+                await tx`update public.turns set active_player_id = ${replacement.player_id} where id = ${activeTurn.id}`;
+              }
+            }
+          }
+        }
+        await notifyRoom(tx, room.id, "PLAYER_LEFT");
+        return {
+          ok: true,
+          left: true,
+          roomId: room.id as string,
+          eventName: "PLAYER_LEFT",
+        };
+      }
       if (room.host_player_id !== guest.playerId)
         return { error: "Only the host can do that.", status: 403 };
+      if (input.action === "end_game") {
+        await tx`update public.games set status = 'ended', ended_at = coalesce(ended_at, now()) where room_id = ${room.id} and status in ('lobby', 'playing', 'results')`;
+        await tx`update public.rooms set status = 'ended' where id = ${room.id}`;
+        await notifyRoom(tx, room.id, "ROOM_ENDED");
+        return {
+          ok: true,
+          ended: true,
+          roomId: room.id as string,
+          eventName: "ROOM_ENDED",
+        };
+      }
       if (input.action === "rematch") {
         if (room.status !== "results")
           return {
