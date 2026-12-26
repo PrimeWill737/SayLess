@@ -31,7 +31,7 @@ export default function MessagePage() {
           Bring Scripture and sermon knowledge into a respectful game built for
           learning and fellowship.
         </p>
-        <Link href="/create" className="button button-dark">
+        <Link href="/create?game=MESSAGE" className="button button-dark">
           Set up a room{" "}
           <span className="arrow">
             <Icon name="arrow-up-right" />

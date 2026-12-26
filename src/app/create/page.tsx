@@ -5,7 +5,14 @@ import { CreateRoomForm } from "@/features/rooms/create-room-form";
 
 export const metadata = { title: "Start a room — SAYLESS" };
 
-export default function CreatePage() {
+export default async function CreatePage({
+  searchParams,
+}: {
+  searchParams: Promise<{ game?: string | string[] }>;
+}) {
+  const params = await searchParams;
+  const initialGameSection =
+    params.game === "MESSAGE" ? "MESSAGE" : "TABOO";
   return (
     <main className="flow-shell">
       <header className="flow-nav">
@@ -36,7 +43,7 @@ export default function CreatePage() {
           Choose a game and settings. Friends can join with a code; no account
           is needed.
         </p>
-        <CreateRoomForm />
+        <CreateRoomForm initialGameSection={initialGameSection} />
       </section>
     </main>
   );

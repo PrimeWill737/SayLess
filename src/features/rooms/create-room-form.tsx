@@ -5,11 +5,17 @@ import { useRouter } from "next/navigation";
 import { Icon } from "@/components/icon";
 import { FancyLoader } from "@/components/loaders";
 
-export function CreateRoomForm() {
+export function CreateRoomForm({
+  initialGameSection = "TABOO",
+}: {
+  initialGameSection?: "TABOO" | "MESSAGE";
+}) {
   const router = useRouter();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [gameSection, setGameSection] = useState<"TABOO" | "MESSAGE">("TABOO");
+  const [gameSection, setGameSection] = useState<"TABOO" | "MESSAGE">(
+    initialGameSection,
+  );
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
