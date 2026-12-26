@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import { CardReview } from "@/features/admin/card-review";
 export const metadata = { title: "Card review — SAYLESS" };
 export default function AdminCardsPage() {
@@ -19,7 +20,9 @@ export default function AdminCardsPage() {
         <nav className="admin-nav">
           <Link href="/admin/message-content">THE MESSAGE</Link>
           <Link href="/admin/reports">REPORTS</Link>
-          <Link href="/">← Back home</Link>
+          <Link href="/">
+            <Icon name="arrow-left" /> Back home
+          </Link>
         </nav>
       </header>
       <CardReview />

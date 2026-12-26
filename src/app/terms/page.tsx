@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import Image from "next/image";
 export const metadata = { title: "Terms — SAYLESS" };
 export default function TermsPage() {
@@ -15,7 +16,9 @@ export default function TermsPage() {
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <article className="plain-page legal-page">
         <div className="eyebrow">SAYLESS · TERMS</div>
@@ -40,7 +43,9 @@ export default function TermsPage() {
           attribution and editorial review are recorded.
         </p>
         <p>
-          <Link href="/rules">How to play →</Link>
+          <Link href="/rules">
+            How to play <Icon name="arrow-right" />
+          </Link>
         </p>
       </article>
     </main>

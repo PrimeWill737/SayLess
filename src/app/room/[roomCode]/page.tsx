@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import { RoomLobby } from "@/features/rooms/room-lobby";
 
 export const metadata = { title: "Room lobby — SAYLESS" };
@@ -23,7 +24,9 @@ export default async function RoomPage({
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <RoomLobby roomCode={roomCode.toUpperCase()} />
     </main>

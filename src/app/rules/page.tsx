@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import Image from "next/image";
 export const metadata = { title: "How to play — SAYLESS" };
 export default function RulesPage() {
@@ -15,7 +16,9 @@ export default function RulesPage() {
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <section className="plain-page">
         <div className="eyebrow">HOW IT WORKS</div>
@@ -51,7 +54,10 @@ export default function RulesPage() {
           </article>
         </div>
         <Link className="button button-dark" href="/create">
-          Start a room <span className="arrow">↗</span>
+          Start a room{" "}
+          <span className="arrow">
+            <Icon name="arrow-up-right" />
+          </span>
         </Link>
       </section>
     </main>

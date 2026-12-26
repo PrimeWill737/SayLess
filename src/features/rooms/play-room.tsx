@@ -334,8 +334,10 @@ export function PlayRoom({
         </div>
       ) : (
         <div className="waiting-word-card">
-          <span className="live-dot" /> {data.turn?.teamName} team is up. Keep
-          the word secret and listen to the clues.
+          <span className="live-dot" />
+          {data.turn?.activePlayerName ?? "A teammate"} from{" "}
+          {data.turn?.teamName ?? "the active"} team is up. Keep the word secret
+          and listen to the clues.
         </div>
       )}
       {data.turn?.isDescriber &&

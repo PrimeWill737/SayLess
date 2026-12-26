@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import Image from "next/image";
 import { tabooCards } from "@/features/taboo/cards";
 export const metadata = { title: "TABOO — SAYLESS" };
@@ -16,7 +17,9 @@ export default function TabooPage() {
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <section className="detail-hero detail-taboo">
         <div className="eyebrow">
@@ -32,7 +35,10 @@ export default function TabooPage() {
           obvious clues are off limits.
         </p>
         <Link href="/create" className="button button-dark">
-          Set up a room <span className="arrow">↗</span>
+          Set up a room{" "}
+          <span className="arrow">
+            <Icon name="arrow-up-right" />
+          </span>
         </Link>
         <div className="rules-row">
           <article>

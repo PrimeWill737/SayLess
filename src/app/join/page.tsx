@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import { JoinRoomForm } from "@/features/rooms/join-room-form";
 
 export const metadata = { title: "Join a room — SAYLESS" };
@@ -23,7 +24,9 @@ export default async function JoinPage({
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <section className="flow-card join-card">
         <div className="eyebrow">YOU HAVE AN INVITE</div>

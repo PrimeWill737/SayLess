@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import Image from "next/image";
 export const metadata = { title: "THE MESSAGE — SAYLESS" };
 export default function MessagePage() {
@@ -15,7 +16,9 @@ export default function MessagePage() {
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <section className="detail-hero detail-message">
         <div className="eyebrow">THE THOUGHTFUL ONE · LEARN TOGETHER</div>
@@ -29,7 +32,10 @@ export default function MessagePage() {
           learning and fellowship.
         </p>
         <Link href="/create" className="button button-dark">
-          Set up a room <span className="arrow">↗</span>
+          Set up a room{" "}
+          <span className="arrow">
+            <Icon name="arrow-up-right" />
+          </span>
         </Link>
         <div className="mode-grid">
           <div>

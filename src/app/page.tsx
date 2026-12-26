@@ -1,5 +1,6 @@
 import Link from "next/link";
 import Image from "next/image";
+import { Icon } from "@/components/icon";
 
 const Logo = ({ className = "" }: { className?: string }) => (
   <Image
@@ -14,7 +15,7 @@ const Logo = ({ className = "" }: { className?: string }) => (
 
 const Arrow = () => (
   <span aria-hidden="true" className="arrow">
-    ↗
+    <Icon name="arrow-up-right" />
   </span>
 );
 
@@ -30,7 +31,7 @@ export default function HomePage() {
           <Link href="/rules">How to play</Link>
         </nav>
         <Link className="nav-join" href="/join">
-          Join a room <span aria-hidden="true">↗</span>
+          Join a room <Icon name="arrow-up-right" aria-hidden="true" />
         </Link>
       </header>
 
@@ -53,7 +54,7 @@ export default function HomePage() {
               Start a room <Arrow />
             </Link>
             <Link className="text-link" href="/join">
-              I have a room code <span aria-hidden="true">→</span>
+              I have a room code <Icon name="arrow-right" aria-hidden="true" />
             </Link>
           </div>
           <div className="trust-row">
@@ -72,7 +73,7 @@ export default function HomePage() {
           role="img"
         >
           <div className="art-sticker sticker-top">
-            YOUR TURN <span>✳</span>
+            YOUR TURN <Icon name="sparkle" />
           </div>
           <div className="art-sun" />
           <div className="orbit orbit-one" />
@@ -89,7 +90,7 @@ export default function HomePage() {
               <br />
               SAYING IT.
             </strong>
-            <i>↗</i>
+            <Icon name="arrow-up-right" />
           </div>
           <div className="art-person person-left">
             <b>O</b>
@@ -100,7 +101,7 @@ export default function HomePage() {
             <i />
           </div>
           <div className="art-sticker sticker-bottom">
-            ROUND 01 <span>♡</span>
+            ROUND 01 <Icon name="sparkle" />
           </div>
         </div>
       </section>
@@ -124,7 +125,7 @@ export default function HomePage() {
             <div className="game-card-top">
               <span className="game-index">01 / THE CLASSIC</span>
               <span className="game-glyph" aria-hidden="true">
-                ✳
+                <Icon name="sparkle" />
               </span>
             </div>
             <div className="mini-card-stack" aria-hidden="true">
@@ -136,7 +137,10 @@ export default function HomePage() {
               <div className="mini-card mini-front">
                 <small>YOUR WORD</small>
                 <strong>VACATION</strong>
-                <span>✳ &nbsp; beach &nbsp; ✳ &nbsp; hotel</span>
+                <span>
+                  <Icon name="sparkle" /> &nbsp; beach &nbsp;{" "}
+                  <Icon name="sparkle" /> &nbsp; hotel
+                </span>
               </div>
             </div>
             <div className="game-card-copy">
@@ -147,7 +151,7 @@ export default function HomePage() {
                 </p>
               </div>
               <span className="round-link" aria-hidden="true">
-                ↗
+                <Icon name="arrow-up-right" />
               </span>
             </div>
             <div className="game-meta">
@@ -164,7 +168,7 @@ export default function HomePage() {
             <div className="game-card-top">
               <span className="game-index">02 / THE THOUGHTFUL ONE</span>
               <span className="game-glyph" aria-hidden="true">
-                ✺
+                <Icon name="sparkle" />
               </span>
             </div>
             <div className="message-visual" aria-hidden="true">
@@ -187,7 +191,7 @@ export default function HomePage() {
                 <p>Scripture, sermons, and the questions that stay with you.</p>
               </div>
               <span className="round-link" aria-hidden="true">
-                ↗
+                <Icon name="arrow-up-right" />
               </span>
             </div>
             <div className="game-meta">

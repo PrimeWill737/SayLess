@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import { ModerationQueue } from "@/features/admin/moderation";
 export const metadata = { title: "Moderation — SAYLESS" };
 export default function ReportsPage() {
@@ -19,7 +20,9 @@ export default function ReportsPage() {
         <nav className="admin-nav">
           <Link href="/admin/cards">TABOO</Link>
           <Link href="/admin/message-content">THE MESSAGE</Link>
-          <Link href="/">← Home</Link>
+          <Link href="/">
+            <Icon name="arrow-left" /> Home
+          </Link>
         </nav>
       </header>
       <ModerationQueue />

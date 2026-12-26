@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { PlayRoom } from "@/features/rooms/play-room";
 import { ReportControl } from "@/features/rooms/report-control";
 import { PageSkeleton } from "@/components/loaders";
+import { Icon } from "@/components/icon";
 
 type Player = {
   id: string;
@@ -192,7 +193,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
                 }
                 aria-label={`Remove ${player.name}`}
               >
-                ×
+                <Icon name="close" />
               </button>
             )}
           </article>

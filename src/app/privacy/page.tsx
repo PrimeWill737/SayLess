@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import Image from "next/image";
 export const metadata = { title: "Privacy — SAYLESS" };
 export default function PrivacyPage() {
@@ -15,7 +16,9 @@ export default function PrivacyPage() {
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <article className="plain-page legal-page">
         <div className="eyebrow">SAYLESS · PRIVACY</div>
@@ -41,7 +44,9 @@ export default function PrivacyPage() {
           collecting or storing player records through the SAYLESS app.
         </p>
         <p>
-          <Link href="/terms">Read the development terms note →</Link>
+          <Link href="/terms">
+            Read the development terms note <Icon name="arrow-right" />
+          </Link>
         </p>
       </article>
     </main>

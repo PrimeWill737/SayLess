@@ -2,6 +2,7 @@
 
 import { type FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
+import { Icon } from "@/components/icon";
 import { FancyLoader } from "@/components/loaders";
 
 export function CreateRoomForm() {
@@ -154,7 +155,7 @@ export function CreateRoomForm() {
           <>
             Create room
             <span className="arrow" aria-hidden="true">
-              ↗
+              <Icon name="arrow-up-right" />
             </span>
           </>
         )}

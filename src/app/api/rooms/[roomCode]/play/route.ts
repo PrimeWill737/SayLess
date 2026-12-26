@@ -55,6 +55,10 @@ export async function GET(_request: Request, context: Context) {
     );
   const [turn] =
     await sql`select t.id, t.team_id as "teamId", t.active_player_id as "activePlayerId", t.started_at as "startedAt", t.ends_at as "endsAt", t.status, rd.id as "roundId", rd.mode as "roundMode", rd.settings->>'cardId' as "cardId", rd.settings->>'questionId' as "questionId", p.display_name as "activePlayerName", tm.name as "teamName" from public.turns t join public.rounds rd on rd.id=t.round_id join public.profiles p on p.id=t.active_player_id join public.teams tm on tm.id=t.team_id where rd.game_id=${game.id} order by t.turn_order desc limit 1`;
+  const gameSettings =
+    typeof game.settings === "string"
+      ? JSON.parse(game.settings)
+      : game.settings;
   const [scoreRows, players] = await Promise.all([
     sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`,
     sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`,
@@ -63,7 +67,7 @@ export async function GET(_request: Request, context: Context) {
   let question: Record<string, unknown> | null = null;
   if (turn?.cardId && turn.activePlayerId === guest.playerId) {
     const [row] =
-      await sql`select c.id,target_word as "targetWord",forbidden_words as "forbiddenWords",category from public.taboo_cards c join public.taboo_categories cat on cat.id=c.category_id where c.id=${turn.cardId}`;
+      await sql`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",cat.name as category from public.taboo_cards c join public.taboo_categories cat on cat.id=c.category_id where c.id=${turn.cardId}`;
     card = row ?? null;
   }
   if (turn?.questionId) {
@@ -111,7 +115,7 @@ export async function GET(_request: Request, context: Context) {
         playlistMode: game.mode,
         status: game.status,
         currentRound: game.currentRound,
-        maxRounds: game.settings?.maxRounds ?? 0,
+        maxRounds: gameSettings?.maxRounds ?? 0,
       },
       turn: turn
         ? {

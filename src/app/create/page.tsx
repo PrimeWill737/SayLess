@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { Icon } from "@/components/icon";
 import { CreateRoomForm } from "@/features/rooms/create-room-form";
 
 export const metadata = { title: "Start a room — SAYLESS" };
@@ -18,7 +19,9 @@ export default function CreatePage() {
             priority
           />
         </Link>
-        <Link href="/">← Back home</Link>
+        <Link href="/">
+          <Icon name="arrow-left" /> Back home
+        </Link>
       </header>
       <section className="flow-card">
         <div className="eyebrow">
