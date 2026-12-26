@@ -96,8 +96,7 @@ export async function POST(request: Request) {
       targetScore: input.targetScore,
       totalTurns: input.totalTurns,
       messageMode:
-        input.gameSection === "MESSAGE" &&
-        input.battleMode === "sermon_battles"
+        input.gameSection === "MESSAGE" && input.battleMode === "sermon_battles"
           ? "sermon_battles"
           : input.messageMode,
     });

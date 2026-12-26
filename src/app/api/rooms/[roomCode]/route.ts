@@ -62,7 +62,7 @@ export async function GET(_request: Request, context: Context) {
     const guest = await getCurrentGuest();
     const [room] = await sql`
       select r.id, r.code, r.game_section as "gameSection", r.status, r.join_policy as "joinPolicy", r.visibility,
-        r.max_players as "maxPlayers", r.settings, r.host_player_id = ${guest?.playerId ?? null}::uuid as "isHost",
+        r.max_players as "maxPlayers", r.settings, r.host_player_id as "hostPlayerId", r.host_player_id = ${guest?.playerId ?? null}::uuid as "isHost",
         coalesce(json_agg(json_build_object('id', p.id, 'name', p.display_name, 'avatar', p.avatar_key,
           'role', m.role, 'ready', m.ready, 'status', m.status, 'teamId', m.team_id,
           'teamName', t.name, 'teamColor', t.colour_key) order by m.joined_at)
@@ -108,7 +108,7 @@ export async function GET(_request: Request, context: Context) {
       );
     }
     const safeRoom =
-      isMember || (guest && room.host_player_id === guest.playerId)
+      isMember || (guest && room.hostPlayerId === guest.playerId)
         ? room
         : {
             code: room.code,
@@ -122,7 +122,26 @@ export async function GET(_request: Request, context: Context) {
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
-    console.error("Room GET failed", error);
+    const databaseError = error as {
+      code?: string;
+      name?: string;
+      message?: string;
+      cause?: unknown;
+      errors?: unknown[];
+    };
+    const cause = (databaseError.errors?.[0] ?? databaseError.cause) as
+      { code?: string; name?: string; message?: string } | undefined;
+    console.error(
+      "Room GET failed",
+      JSON.stringify({
+        name: databaseError.name ?? "UnknownError",
+        code: databaseError.code ?? cause?.code ?? "UNKNOWN",
+        message: databaseError.message ?? "",
+        cause: cause
+          ? { name: cause.name, code: cause.code, message: cause.message }
+          : undefined,
+      }),
+    );
     return Response.json(
       { error: "Room service is temporarily unavailable. Please try again." },
       { status: 503 },
@@ -181,7 +200,9 @@ export async function POST(request: Request, context: Context) {
         left join public.room_members m on m.team_id = t.id and m.status = 'active'
         where t.room_id = ${room.id}
         group by t.id, t.sort_order
-        order by count(m.id), t.sort_order
+        order by count(m.id) filter (where m.status = 'active'),
+                 count(m.id) filter (where m.status in ('active', 'pending')),
+                 t.sort_order
         limit 1
       `;
       const membershipStatus =
@@ -432,8 +453,25 @@ export async function PATCH(request: Request, context: Context) {
       if (room.status !== "lobby")
         return { error: "This room is no longer in the lobby.", status: 409 };
       if (input.action === "approve") {
-        const [approved] =
-          await tx`update public.room_members set status = 'active', ready = false, last_seen_at = now() where room_id = ${room.id} and player_id = ${input.playerId} and status = 'pending' returning id`;
+        const [approved] = await tx`
+          update public.room_members m
+          set status = 'active', ready = false, last_seen_at = now(),
+              team_id = (
+                select t.id
+                from public.teams t
+                left join public.room_members active_member
+                  on active_member.team_id = t.id
+                 and active_member.status = 'active'
+                where t.room_id = ${room.id}
+                group by t.id, t.sort_order
+              order by count(active_member.id) filter (where active_member.status = 'active'),
+                       count(active_member.id) filter (where active_member.status in ('active', 'pending')),
+                       t.sort_order
+                limit 1
+              )
+          where m.room_id = ${room.id} and m.player_id = ${input.playerId} and m.status = 'pending'
+          returning m.id
+        `;
         return approved
           ? (await notifyRoom(tx, room.id, "PLAYER_APPROVED"), { ok: true })
           : { error: "That player is no longer waiting.", status: 409 };
