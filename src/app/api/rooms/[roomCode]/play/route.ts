@@ -209,8 +209,40 @@ async function fetchPlayState(
       ...(game.status === "results"
         ? { answer: questionRow.answer, explanation: questionRow.explanation }
         : {}),
+      ...(isDescriber && game.status === "playing" && questionRow.answer
+        ? {
+            hint: {
+              firstLetter: String(questionRow.answer).trim().charAt(0),
+              answerLength: String(questionRow.answer).trim().length,
+            },
+          }
+        : {}),
     };
   }
+  const answers =
+    game.status === "results"
+      ? await sql`
+          select distinct on (content_id)
+            content_id as id, mode, prompt, answer, explanation, clues
+          from (
+            select c.id::text as content_id, 'classic'::text as mode,
+              c.target_word as prompt, c.target_word as answer,
+              null::text as explanation, null::jsonb as clues,
+              e.created_at
+            from public.game_events e
+            join public.taboo_cards c on c.id=(e.payload->>'cardId')::uuid
+            where e.game_id=${game.id} and e.payload ? 'cardId'
+            union all
+            select q.id::text as content_id, q.mode, q.prompt,
+              q.canonical_answer as answer, q.explanation, q.clues,
+              e.created_at
+            from public.game_events e
+            join public.message_questions q on q.id=(e.payload->>'questionId')::uuid
+            where e.game_id=${game.id} and e.payload ? 'questionId'
+          ) played
+          order by content_id, created_at
+        `
+      : [];
   return {
     notFound: false as const,
     payload: {
@@ -237,6 +269,7 @@ async function fetchPlayState(
         : null,
       card,
       question,
+      answers,
       preloaded,
       scores: scoreRows,
       players,
@@ -534,7 +567,16 @@ export async function PATCH(request: Request, context: Context) {
     if ("roomId" in result && result.roomId && result.eventName) {
       broadcastRoomEvent(result.roomId, result.eventName);
     }
-    const state = await fetchPlayState(code, guest.playerId);
+    let state:
+      | Awaited<ReturnType<typeof fetchPlayState>>
+      | undefined;
+    try {
+      state = await fetchPlayState(code, guest.playerId);
+    } catch (stateError) {
+      // The action already committed. Do not report a failed action just
+      // because the follow-up snapshot read needs the client's next poll.
+      console.error("Committed game action snapshot failed", stateError);
+    }
     return Response.json(
       { ...result, ...(!state || state.notFound ? {} : { state: state.payload }) },
       {

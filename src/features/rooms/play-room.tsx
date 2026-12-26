@@ -41,7 +41,16 @@ type GameData = {
     forbiddenWords?: string[] | null;
     answer?: string;
     explanation?: string;
+    hint?: { firstLetter: string; answerLength: number };
   } | null;
+  answers?: {
+    id: string;
+    mode: string;
+    prompt: string;
+    answer: string;
+    explanation: string | null;
+    clues: unknown;
+  }[];
   preloaded: {
     id: string;
     targetWord?: string;
@@ -76,6 +85,7 @@ export function PlayRoom({
     "correct" | "skip" | "forbidden" | "answer" | null
   >(null);
   const [answerInput, setAnswerInput] = useState("");
+  const [hintShown, setHintShown] = useState(false);
   const [cardColorIndex, setCardColorIndex] = useState(0);
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
@@ -196,6 +206,7 @@ export function PlayRoom({
     if (shownPromptId.current !== null) {
       setCardColorIndex((index) => (index + 1) % 6);
       setAnswerInput("");
+      setHintShown(false);
     }
     shownPromptId.current = promptId;
   }, [promptId]);
@@ -358,11 +369,27 @@ export function PlayRoom({
             </div>
           ))}
         </div>
-        {data.question?.answer && (
-          <div className="revealed-answer">
-            <strong>Answer:</strong> {data.question.answer}
-            {data.question.explanation && <p>{data.question.explanation}</p>}
+        {data.answers?.length ? (
+          <div className="results-answers">
+            <h2>All answers</h2>
+            {data.answers.map((item) => (
+              <article className="revealed-answer" key={item.id}>
+                <small>{item.mode.replaceAll("_", " ")}</small>
+                <strong>{item.answer}</strong>
+                <p>{item.prompt}</p>
+                {item.explanation && <p>{item.explanation}</p>}
+                {Array.isArray(item.clues) && item.clues.length > 0 && (
+                  <ol>
+                    {(item.clues as string[]).map((clue, index) => (
+                      <li key={`${item.id}-${index}`}>{clue}</li>
+                    ))}
+                  </ol>
+                )}
+              </article>
+            ))}
           </div>
+        ) : (
+          <p>No answer details were recorded for this game.</p>
         )}
         {isHost ? (
           <button
@@ -481,6 +508,23 @@ export function PlayRoom({
               ))}
             </fieldset>
           ) : null}
+          {data.turn?.isDescriber && data.question.hint && (
+            <div className="question-hint-control">
+              <button
+                type="button"
+                className="button button-outline"
+                disabled={hintShown}
+                onClick={() => setHintShown(true)}
+              >
+                {hintShown ? "Hint revealed" : "Reveal a hint"}
+              </button>
+              {hintShown && (
+                <span role="status">
+                  Starts with “{data.question.hint.firstLetter}” · {data.question.hint.answerLength} characters
+                </span>
+              )}
+            </div>
+          )}
           {data.question.mode === "message_taboo" &&
           data.turn?.isDescriber &&
           data.question.answer ? (

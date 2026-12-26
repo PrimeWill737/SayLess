@@ -1336,6 +1336,34 @@ input:focus-visible {
   margin: 6px 0 0;
   color: #6d746e;
 }
+
+.results-answers {
+  display: grid;
+  gap: 12px;
+  margin: 24px 0;
+}
+
+.results-answers h2 {
+  margin: 0;
+}
+
+.results-answers .revealed-answer {
+  display: grid;
+  gap: 6px;
+}
+
+.results-answers .revealed-answer small {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.question-hint-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0;
+}
 .answer-choices {
   display: grid;
   gap: 8px;
