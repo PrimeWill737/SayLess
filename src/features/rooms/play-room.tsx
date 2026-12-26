@@ -100,6 +100,8 @@ export function PlayRoom({
   const turnIdRef = useRef<string | null>(null);
   const shownPromptId = useRef<string | null>(null);
   const refreshSequence = useRef(0);
+  const optimisticEpochRef = useRef(0);
+  const inFlightPatchesRef = useRef(0);
   const hasDataRef = useRef(false);
   const hasPreloadedRef = useRef(false);
   const lastSyncAtRef = useRef(0);
@@ -109,6 +111,7 @@ export function PlayRoom({
   const refresh = useCallback(
     async (includePreloaded = !hasPreloadedRef.current) => {
       const sequence = ++refreshSequence.current;
+      const epoch = optimisticEpochRef.current;
       const url = includePreloaded
         ? `/api/rooms/${roomCode}/play`
         : `/api/rooms/${roomCode}/play?preloaded=0`;
@@ -128,7 +131,12 @@ export function PlayRoom({
       }
       if (!response.ok)
         throw new Error(next.error ?? "Could not load game state.");
-      if (sequence !== refreshSequence.current) return;
+      if (
+        sequence !== refreshSequence.current ||
+        epoch !== optimisticEpochRef.current ||
+        inFlightPatchesRef.current > 0
+      )
+        return;
       lastSyncAtRef.current = Date.now();
       consecutiveErrorsRef.current = 0;
       hasDataRef.current = true;
@@ -188,8 +196,8 @@ export function PlayRoom({
     let timer: number | undefined;
     let polling = false;
     const poll = async (force = false) => {
-      if (polling) return;
-      if (!force && Date.now() - lastPatchAtRef.current < 400) return;
+      if (polling || inFlightPatchesRef.current > 0) return;
+      if (!force && Date.now() - lastPatchAtRef.current < 2000) return;
       polling = true;
       try {
         await refresh(!hasPreloadedRef.current);
@@ -327,10 +335,13 @@ export function PlayRoom({
         secondsLeft > 0 &&
         data.turn.isDescriber &&
         Boolean(nextPreloaded) &&
-        (action === "correct" || action === "skip" || action === "forbidden");
+        (action === "correct" ||
+          action === "skip" ||
+          action === "forbidden" ||
+          action === "answer");
 
       if (canInstantSwap && nextPreloaded) {
-        const delta =
+        const optimisticDelta =
           action === "correct"
             ? 1
             : action === "forbidden" &&
@@ -340,13 +351,16 @@ export function PlayRoom({
               : 0;
         const remaining = data.preloaded.slice(1);
         const nextScores =
-          delta !== 0
+          optimisticDelta !== 0
             ? data.scores.map((team) =>
                 team.id === data.turn?.teamId
-                  ? { ...team, score: team.score + delta }
+                  ? { ...team, score: team.score + optimisticDelta }
                   : team,
               )
             : data.scores;
+        optimisticEpochRef.current += 1;
+        refreshSequence.current += 1;
+        inFlightPatchesRef.current += 1;
         setData({
           ...data,
           scores: nextScores,
@@ -367,7 +381,11 @@ export function PlayRoom({
                   mode: nextPreloaded.mode ?? data.game.mode,
                   prompt: nextPreloaded.prompt ?? "",
                   choices: nextPreloaded.choices ?? null,
-                  clues: nextPreloaded.clues,
+                  clues:
+                    (nextPreloaded.mode ?? data.game.mode) === "guess_sermon" &&
+                    Array.isArray(nextPreloaded.clues)
+                      ? nextPreloaded.clues.slice(0, 1)
+                      : nextPreloaded.clues,
                   ...(nextPreloaded.mode === "message_taboo" ||
                   data.game.mode === "message_taboo"
                     ? {
@@ -378,6 +396,7 @@ export function PlayRoom({
                 }
               : data.question,
         });
+        setAnswerInput("");
         setError("");
         lastPatchAtRef.current = Date.now();
         void fetch(`/api/rooms/${roomCode}/play`, {
@@ -394,6 +413,8 @@ export function PlayRoom({
             const result = await readJsonSafe<{
               error?: string;
               sameTurn?: boolean;
+              pointsDelta?: number;
+              teamId?: string;
               serverNow?: number;
               state?: GameData;
             }>(response);
@@ -405,11 +426,32 @@ export function PlayRoom({
             if (result?.serverNow) {
               setClockOffset(result.serverNow - Date.now());
             }
+            if (
+              action === "answer" &&
+              result?.pointsDelta &&
+              result.pointsDelta !== 0 &&
+              result.teamId
+            ) {
+              setData((current) =>
+                current
+                  ? {
+                      ...current,
+                      scores: current.scores.map((team) =>
+                        team.id === result.teamId
+                          ? { ...team, score: team.score + result.pointsDelta! }
+                          : team,
+                      ),
+                    }
+                  : current,
+              );
+            }
             if (result?.state) {
               hasPreloadedRef.current = result.state.preloaded.length > 0;
               setData(result.state);
-            } else if (remaining.length <= 4) {
-              void refresh(true);
+            } else if (remaining.length <= 4 && inFlightPatchesRef.current <= 1) {
+              window.setTimeout(() => {
+                if (inFlightPatchesRef.current === 0) void refresh(true);
+              }, 50);
             }
           })
           .catch((cause) => {
@@ -428,6 +470,12 @@ export function PlayRoom({
               setServicePaused(true);
             }
             setError(msg);
+          })
+          .finally(() => {
+            inFlightPatchesRef.current = Math.max(
+              0,
+              inFlightPatchesRef.current - 1,
+            );
           });
         return;
       }

@@ -631,6 +631,7 @@ export async function PATCH(request: Request, context: Context) {
       const [event] =
         await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},${eventType},${JSON.stringify({ cardId: turn.card_id, questionId: turn.question_id, timedOut, answerCorrect })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing returning id`;
       if (!event) return { ok: true, duplicate: true };
+      let pointsDelta = 0;
       if (effectiveAction === "correct" || answerCorrect) {
         const clueNumber = Math.min(
           4,
@@ -651,11 +652,13 @@ export async function PATCH(request: Request, context: Context) {
                 : activeMode === "complete_quote"
                   ? 20
                   : 20;
+        pointsDelta = points;
         await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${points},'correct',${event.id})`;
       } else if (
         effectiveAction === "forbidden" &&
         (activeMode === "classic" || activeMode === "message_taboo")
       ) {
+        pointsDelta = -1;
         await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},-1,'forbidden',${event.id})`;
         if (opponentTabooCall) {
           await notifyRoom(tx, game.room_id, "TABOO_CALLED");
@@ -721,7 +724,7 @@ export async function PATCH(request: Request, context: Context) {
           15_000,
           Math.max(0, Date.now() - patchStartedAt),
         );
-        if (serverWaitMs > 0) {
+        if (serverWaitMs >= 500) {
           await tx`update public.turns set ends_at = ends_at + (${serverWaitMs} * interval '1 millisecond') where id=${turn.id}`;
         }
         await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
@@ -729,6 +732,8 @@ export async function PATCH(request: Request, context: Context) {
           ok: true,
           finished: false,
           sameTurn: true,
+          pointsDelta,
+          teamId: turn.team_id as string,
           roomId: game.room_id as string,
           eventName: "WORD_ADVANCED",
         };
