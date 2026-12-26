@@ -25,15 +25,20 @@ export function CreateRoomForm() {
           gameSection: formData.get("gameSection"),
           messageMode:
             formData.get("gameSection") === "MESSAGE"
-              ? formData.get("battleMode") === "sermon_battles"
-                ? "sermon_battles"
-                : formData.get("messageMode")
-              : undefined,
+              ? formData.get("messageMode")
+              : "guess_sermon",
+          battleMode:
+            formData.get("gameSection") === "MESSAGE"
+              ? formData.get("battleMode")
+              : "off",
           avatarKey: formData.get("avatarKey"),
           visibility: formData.get("visibility"),
           joinPolicy: formData.get("joinPolicy"),
           turnSeconds: Number(formData.get("turnSeconds")),
-          targetScore: Number(formData.get("targetScore")),
+          targetScore:
+            formData.get("gameSection") === "TABOO"
+              ? Number(formData.get("targetScore") ?? 10)
+              : 10,
           totalTurns: Number(formData.get("totalTurns") ?? 0),
         }),
       });

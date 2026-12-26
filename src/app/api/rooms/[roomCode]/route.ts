@@ -303,7 +303,7 @@ export async function PATCH(request: Request, context: Context) {
         await tx`update public.room_members set ready=false where room_id=${room.id} and status='active'`;
         await tx`update public.rooms set status='lobby' where id=${room.id}`;
         await notifyRoom(tx, room.id, "REMATCH_STARTED");
-        return { ok: true };
+        return { ok: true, roomId: room.id as string, eventName: "REMATCH_STARTED" };
       }
       if (input.action === "lock") {
         if (!["lobby", "locked"].includes(room.status))
@@ -312,12 +312,9 @@ export async function PATCH(request: Request, context: Context) {
             status: 409,
           };
         await tx`update public.rooms set status = ${input.locked ? "locked" : "lobby"} where id = ${room.id}`;
-        await notifyRoom(
-          tx,
-          room.id,
-          input.locked ? "ROOM_LOCKED" : "ROOM_UNLOCKED",
-        );
-        return { ok: true };
+        const eventName = input.locked ? "ROOM_LOCKED" : "ROOM_UNLOCKED";
+        await notifyRoom(tx, room.id, eventName);
+        return { ok: true, roomId: room.id as string, eventName };
       }
       if (input.action === "update_settings") {
         if (!["lobby", "locked"].includes(room.status))
@@ -343,7 +340,7 @@ export async function PATCH(request: Request, context: Context) {
         };
         await tx`update public.rooms set settings = ${JSON.stringify(nextSettings)}::jsonb where id = ${room.id}`;
         await notifyRoom(tx, room.id, "SETTINGS_UPDATED");
-        return { ok: true, settings: nextSettings };
+        return { ok: true, settings: nextSettings, roomId: room.id as string, eventName: "SETTINGS_UPDATED" };
       }
       if (input.action === "start") {
         if (room.status !== "lobby")
@@ -482,7 +479,8 @@ export async function PATCH(request: Request, context: Context) {
           returning m.id
         `;
         return approved
-          ? (await notifyRoom(tx, room.id, "PLAYER_APPROVED"), { ok: true })
+          ? (await notifyRoom(tx, room.id, "PLAYER_APPROVED"),
+            { ok: true, roomId: room.id as string, eventName: "PLAYER_APPROVED" })
           : { error: "That player is no longer waiting.", status: 409 };
       }
       if (input.playerId === guest.playerId)
@@ -490,7 +488,8 @@ export async function PATCH(request: Request, context: Context) {
       const [removed] =
         await tx`update public.room_members set status = 'removed', left_at = now(), ready = false where room_id = ${room.id} and player_id = ${input.playerId} and status in ('active','pending') returning id`;
       return removed
-        ? (await notifyRoom(tx, room.id, "PLAYER_REMOVED"), { ok: true })
+        ? (await notifyRoom(tx, room.id, "PLAYER_REMOVED"),
+          { ok: true, roomId: room.id as string, eventName: "PLAYER_REMOVED" })
         : { error: "That player is no longer in the room.", status: 404 };
     });
     if ("error" in outcome)

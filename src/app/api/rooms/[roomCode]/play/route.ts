@@ -34,8 +34,13 @@ async function lookupCode(context: Context) {
   return /^[A-HJ-NP-Z2-9]{6}$/.test(code) ? code : null;
 }
 
-async function fetchPlayState(code: string, playerId: string) {
+async function fetchPlayState(
+  code: string,
+  playerId: string,
+  options: { includePreloaded?: boolean } = {},
+) {
   if (!sql) return null;
+  const includePreloaded = options.includePreloaded ?? true;
   const [game] =
     await sql`select g.id, g.mode, g.status, g.current_round as "currentRound", g.settings, r.id as "roomId", r.status as "roomStatus" from public.games g join public.rooms r on r.id = g.room_id join public.room_members m on m.room_id = r.id and m.player_id = ${playerId} and m.status = 'active' where r.code = ${code} order by g.created_at desc limit 1`;
   if (!game) return { notFound: true as const };
@@ -45,29 +50,76 @@ async function fetchPlayState(code: string, playerId: string) {
     typeof game.settings === "string"
       ? JSON.parse(game.settings)
       : game.settings;
-  const [scoreRows, players] = await Promise.all([
-    sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`,
-    sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`,
-  ]);
+
+  const isDescriber = Boolean(turn && turn.activePlayerId === playerId);
+  const fetchScoresPromise = sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`;
+  const fetchPlayersPromise = sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`;
+
+  const fetchClassicCardPromise =
+    turn?.roundMode === "classic" && turn.cardId
+      ? sql`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${turn.cardId}`.then(
+          (rows) => rows[0] ?? null,
+        )
+      : Promise.resolve(null);
+
+  const fetchClassicPreloadedPromise =
+    includePreloaded && turn?.roundMode === "classic" && isDescriber
+      ? sql`
+          select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
+                 coalesce(cat.name, 'General') as category
+          from public.taboo_cards c
+          left join public.taboo_categories cat on cat.id = c.category_id
+          where c.status = 'published' and c.id <> ${turn.cardId}::uuid
+          order by random() limit 10
+        `
+      : Promise.resolve([]);
+
+  const fetchQuestionPromise = turn?.questionId
+    ? sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`.then(
+        (rows) => rows[0] ?? null,
+      )
+    : Promise.resolve(null);
+
+  const fetchQuestionPreloadedPromise =
+    includePreloaded && turn?.questionId && isDescriber
+      ? sql`
+          select id, mode, prompt,
+                 case when mode = 'message_taboo' and ${!isDescriber} then null else choices end as choices,
+                 clues
+          from public.message_questions
+          where mode = ${turn.roundMode} and active = true and review_status = 'published'
+            and id <> ${turn.questionId}::uuid
+          order by random() limit 10
+        `
+      : Promise.resolve([]);
+
+  const [scoreRows, players, directCard, classicPreloaded, questionRow, questionPreloaded] =
+    await Promise.all([
+      fetchScoresPromise,
+      fetchPlayersPromise,
+      fetchClassicCardPromise,
+      fetchClassicPreloadedPromise,
+      fetchQuestionPromise,
+      fetchQuestionPreloadedPromise,
+    ]);
+
   const caller = players.find((p) => p.id === playerId);
   const isOpposingTeam = Boolean(
     turn && caller?.teamId && caller.teamId !== turn.teamId,
   );
-  let card = null;
+  let card =
+    turn?.roundMode === "classic" && (isDescriber || isOpposingTeam)
+      ? directCard
+      : null;
   let question: Record<string, unknown> | null = null;
-  let preloaded: Record<string, unknown>[] = [];
+  const preloaded: Record<string, unknown>[] =
+    turn?.roundMode === "classic" ? classicPreloaded : questionPreloaded;
+
   if (
     turn?.roundMode === "classic" &&
-    (turn.activePlayerId === playerId || isOpposingTeam)
+    (isDescriber || isOpposingTeam) &&
+    !card
   ) {
-    preloaded = await sql`
-      select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
-             coalesce(cat.name, 'General') as category
-      from public.taboo_cards c
-      left join public.taboo_categories cat on cat.id = c.category_id
-      where c.status = 'published' and c.id <> ${turn.cardId}::uuid
-      order by random() limit 30
-    `;
     card = await sql.begin(async (tx) => {
       const [round] =
         await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;
@@ -93,49 +145,37 @@ async function fetchPlayState(code: string, playerId: string) {
       return row ?? null;
     });
   }
-  if (turn?.questionId) {
-    preloaded = await sql`
-      select id, mode, prompt,
-             case when mode = 'message_taboo' and ${turn.activePlayerId !== playerId} then null else choices end as choices,
-             clues
-      from public.message_questions
-      where mode = ${turn.roundMode} and active = true and review_status = 'published'
-        and id <> ${turn.questionId}::uuid
-      order by random() limit 30
-    `;
-    const [row] =
-      await sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`;
-    if (row)
-      question = {
-        id: row.id,
-        mode: row.mode,
-        prompt: row.prompt,
-        choices: row.choices,
-        clues:
-          row.mode === "guess_sermon" && Array.isArray(row.clues)
-            ? row.clues.slice(
-                0,
-                Math.min(
-                  row.clues.length,
-                  Math.floor(
-                    Math.max(
-                      0,
-                      (Date.now() - new Date(turn.startedAt).getTime()) / 1000,
-                    ) / 15,
-                  ) + 1,
-                ),
-              )
-            : row.clues,
-        ...(row.mode === "message_taboo" && turn.activePlayerId === playerId
-          ? { forbiddenWords: row.choices }
-          : {}),
-        ...(row.mode === "message_taboo" && turn.activePlayerId === playerId
-          ? { answer: row.answer }
-          : {}),
-        ...(game.status === "results"
-          ? { answer: row.answer, explanation: row.explanation }
-          : {}),
-      };
+  if (questionRow) {
+    question = {
+      id: questionRow.id,
+      mode: questionRow.mode,
+      prompt: questionRow.prompt,
+      choices: questionRow.choices,
+      clues:
+        questionRow.mode === "guess_sermon" && Array.isArray(questionRow.clues)
+          ? questionRow.clues.slice(
+              0,
+              Math.min(
+                questionRow.clues.length,
+                Math.floor(
+                  Math.max(
+                    0,
+                    (Date.now() - new Date(turn!.startedAt).getTime()) / 1000,
+                  ) / 15,
+                ) + 1,
+              ),
+            )
+          : questionRow.clues,
+      ...(questionRow.mode === "message_taboo" && isDescriber
+        ? { forbiddenWords: questionRow.choices }
+        : {}),
+      ...(questionRow.mode === "message_taboo" && isDescriber
+        ? { answer: questionRow.answer }
+        : {}),
+      ...(game.status === "results"
+        ? { answer: questionRow.answer, explanation: questionRow.explanation }
+        : {}),
+    };
   }
   return {
     notFound: false as const,
@@ -172,7 +212,7 @@ async function fetchPlayState(code: string, playerId: string) {
   };
 }
 
-export async function GET(_request: Request, context: Context) {
+export async function GET(request: Request, context: Context) {
   try {
     if (!sql)
       return Response.json(
@@ -188,7 +228,11 @@ export async function GET(_request: Request, context: Context) {
     const code = await lookupCode(context);
     if (!code)
       return Response.json({ error: "Room not found." }, { status: 404 });
-    const data = await fetchPlayState(code, guest.playerId);
+    const url = new URL(request.url);
+    const includePreloaded = url.searchParams.get("preloaded") !== "0";
+    const data = await fetchPlayState(code, guest.playerId, {
+      includePreloaded,
+    });
     if (!data || data.notFound)
       return Response.json(
         { error: "No game is running in this room." },
@@ -351,9 +395,6 @@ export async function PATCH(request: Request, context: Context) {
             ? { cardId: nextContent.id }
             : { questionId: nextContent.id };
         await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
-        // Give every client time to receive and render the committed word before
-        // the shared turn clock starts again.
-        await tx`update public.turns set started_at=now()+interval '2 seconds', ends_at=now()+interval '2 seconds'+(${Number(settings?.turnSeconds) || 60} * interval '1 second') where id=${turn.id}`;
         await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
         return {
           ok: true,
@@ -375,7 +416,7 @@ export async function PATCH(request: Request, context: Context) {
         Number(settings?.maxRounds) ||
         computeTotalTurns(members.count, Number(settings?.totalTurns ?? 0));
       if (
-        (game.mode !== "sermon_battles" &&
+        (game.mode === "classic" &&
           Number(scores.max_score) >= targetScore) ||
         game.current_round >= maxRounds
       ) {

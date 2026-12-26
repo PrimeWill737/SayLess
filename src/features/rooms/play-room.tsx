@@ -81,39 +81,65 @@ export function PlayRoom({
   const turnIdRef = useRef<string | null>(null);
   const shownPromptId = useRef<string | null>(null);
   const refreshSequence = useRef(0);
+  const hasDataRef = useRef(false);
+  const hasPreloadedRef = useRef(false);
+  const lastSyncAtRef = useRef(0);
+  const lastPatchAtRef = useRef(0);
+  const consecutiveErrorsRef = useRef(0);
 
-  const refresh = useCallback(async () => {
-    const sequence = ++refreshSequence.current;
-    const response = await fetch(`/api/rooms/${roomCode}/play`, {
-      cache: "no-store",
-    });
-    const next = await readJsonSafe<GameData & { error?: string }>(response);
-    if (!next)
-      throw new Error("Game service returned an empty response. Please retry.");
-    if (!response.ok)
-      throw new Error(next.error ?? "Could not load game state.");
-    if (sequence !== refreshSequence.current) return;
-    setClockOffset(next.serverNow - Date.now());
-    setData(next);
-    if (next.turn?.id !== turnIdRef.current) {
-      turnIdRef.current = next.turn?.id ?? null;
-      timeoutSent.current = false;
-    }
-    setError("");
-  }, [roomCode]);
+  const refresh = useCallback(
+    async (includePreloaded = !hasPreloadedRef.current) => {
+      const sequence = ++refreshSequence.current;
+      const url = includePreloaded
+        ? `/api/rooms/${roomCode}/play`
+        : `/api/rooms/${roomCode}/play?preloaded=0`;
+      const response = await fetch(url, {
+        cache: "no-store",
+      });
+      const next = await readJsonSafe<GameData & { error?: string }>(response);
+      if (!next)
+        throw new Error(
+          "Game service returned an empty response. Please retry.",
+        );
+      if (!response.ok)
+        throw new Error(next.error ?? "Could not load game state.");
+      if (sequence !== refreshSequence.current) return;
+      lastSyncAtRef.current = Date.now();
+      consecutiveErrorsRef.current = 0;
+      hasDataRef.current = true;
+      if (next.preloaded.length > 0) hasPreloadedRef.current = true;
+      setClockOffset(next.serverNow - Date.now());
+      setData((prev) =>
+        prev && next.preloaded.length === 0 && prev.preloaded.length > 0
+          ? { ...next, preloaded: prev.preloaded }
+          : next,
+      );
+      if (next.turn?.id !== turnIdRef.current) {
+        turnIdRef.current = next.turn?.id ?? null;
+        timeoutSent.current = false;
+      }
+      setError("");
+    },
+    [roomCode],
+  );
 
   useEffect(() => {
     let alive = true;
     let stream: EventSource | null = null;
     let timer: number | undefined;
     let polling = false;
-    const poll = async () => {
+    const poll = async (force = false) => {
       if (polling) return;
+      if (!force && Date.now() - lastPatchAtRef.current < 400) return;
       polling = true;
       try {
-        await refresh();
+        await refresh(!hasPreloadedRef.current);
       } catch (cause) {
-        if (alive) {
+        consecutiveErrorsRef.current += 1;
+        if (
+          alive &&
+          (!hasDataRef.current || consecutiveErrorsRef.current >= 3)
+        ) {
           setError(
             cause instanceof Error ? cause.message : "Connection interrupted.",
           );
@@ -122,21 +148,39 @@ export function PlayRoom({
         polling = false;
       }
     };
-    void poll();
+    void poll(true);
     stream = new EventSource(`/api/rooms/${roomCode}/events`);
-    const onRoomEvent = () => void poll();
-    const onFocus = () => void poll();
+    const onRoomEvent = (event: Event) => {
+      const message = event as MessageEvent<string>;
+      if (message.data) {
+        try {
+          const parsed = JSON.parse(message.data) as { type?: string };
+          if (parsed.type === "CONNECTED") return;
+        } catch {
+          // Ignore malformed event data and sync anyway.
+        }
+      }
+      void poll();
+    };
+    const onFocus = () => void poll(true);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void poll(true);
+    };
     stream.addEventListener("room", onRoomEvent);
-    stream.addEventListener("open", onFocus);
-    stream.addEventListener("error", onFocus);
     window.addEventListener("focus", onFocus);
-    timer = window.setInterval(() => void poll(), 2500);
+    document.addEventListener("visibilitychange", onVisibility);
+    timer = window.setInterval(() => {
+      const sseHealthy = stream?.readyState === EventSource.OPEN;
+      const staleMs = sseHealthy ? 9000 : 2500;
+      if (Date.now() - lastSyncAtRef.current >= staleMs) {
+        void poll();
+      }
+    }, 2500);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);
-      stream?.removeEventListener("open", onFocus);
-      stream?.removeEventListener("error", onFocus);
       window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
       stream?.close();
       if (timer !== undefined) window.clearInterval(timer);
     };
@@ -149,8 +193,10 @@ export function PlayRoom({
   const promptId = data?.card?.id ?? data?.question?.id ?? null;
   useEffect(() => {
     if (!promptId || shownPromptId.current === promptId) return;
-    if (shownPromptId.current !== null)
+    if (shownPromptId.current !== null) {
       setCardColorIndex((index) => (index + 1) % 6);
+      setAnswerInput("");
+    }
     shownPromptId.current = promptId;
   }, [promptId]);
   const countdownTarget = data?.turn
@@ -214,19 +260,28 @@ export function PlayRoom({
         });
         const result = await readJsonSafe<{
           error?: string;
+          sameTurn?: boolean;
           state?: GameData;
         }>(response);
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
         const state = result?.state;
         if (state) {
+          lastPatchAtRef.current = Date.now();
+          lastSyncAtRef.current = Date.now();
+          consecutiveErrorsRef.current = 0;
+          hasPreloadedRef.current = state.preloaded.length > 0;
           setClockOffset(state.serverNow - Date.now());
           setData(state);
           if (state.turn?.id !== turnIdRef.current) {
             turnIdRef.current = state.turn?.id ?? null;
             timeoutSent.current = false;
+          } else if (action === "skip" && secondsLeft === 0 && result?.sameTurn) {
+            window.setTimeout(() => {
+              timeoutSent.current = false;
+            }, 350);
           }
-        } else await refresh();
+        } else await refresh(true);
         setAnswerInput("");
       } catch (cause) {
         setData(previousData);

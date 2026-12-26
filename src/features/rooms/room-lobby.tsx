@@ -59,10 +59,20 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     }>(response);
     if (!data)
       throw new Error("Room service returned an empty response. Retrying…");
-    if (!response.ok)
-      throw new Error(data.error ?? "Could not load this room.");
-    if (data.pending)
-      throw new Error("Your request is waiting for the host to approve it.");
+    if (!response.ok) {
+      const err = new Error(
+        data.error ?? "Could not load this room.",
+      ) as Error & { fatal?: boolean };
+      err.fatal = [401, 403, 404].includes(response.status);
+      throw err;
+    }
+    if (data.pending) {
+      const err = new Error(
+        "Your request is waiting for the host to approve it.",
+      ) as Error & { fatal?: boolean };
+      err.fatal = true;
+      throw err;
+    }
     setRoom(data.room);
     setPlayerId(data.playerId);
     setError("");
@@ -73,29 +83,61 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     let stopped = false;
     let stream: EventSource | null = null;
     let timer: number | undefined;
+    let loading = false;
+    let lastSyncAt = 0;
+    let consecutiveErrors = 0;
     const load = async () => {
-      if (stopped) return;
+      if (stopped || loading) return;
+      loading = true;
       try {
         await refresh();
+        lastSyncAt = Date.now();
+        consecutiveErrors = 0;
       } catch (cause) {
-        if (alive) {
-          stopped = true;
-          stream?.close();
-          if (timer !== undefined) window.clearInterval(timer);
+        consecutiveErrors += 1;
+        const fatal = Boolean((cause as { fatal?: boolean })?.fatal);
+        if (alive && (fatal || consecutiveErrors >= 3)) {
+          if (fatal) {
+            stopped = true;
+            stream?.close();
+            if (timer !== undefined) window.clearInterval(timer);
+          }
           setError(
             cause instanceof Error ? cause.message : "Room connection lost.",
           );
         }
+      } finally {
+        loading = false;
       }
     };
     void load();
     stream = new EventSource(`/api/rooms/${roomCode}/events`);
-    const onRoomEvent = () => void load();
+    const onRoomEvent = (event: Event) => {
+      const message = event as MessageEvent<string>;
+      if (message.data) {
+        try {
+          const parsed = JSON.parse(message.data) as { type?: string };
+          if (parsed.type === "CONNECTED") return;
+        } catch {
+          // Ignore malformed event data.
+        }
+      }
+      void load();
+    };
+    const onFocus = () => void load();
     stream.addEventListener("room", onRoomEvent);
-    timer = window.setInterval(() => void load(), 2000);
+    window.addEventListener("focus", onFocus);
+    timer = window.setInterval(() => {
+      const sseHealthy = stream?.readyState === EventSource.OPEN;
+      const staleMs = sseHealthy ? 8000 : 2500;
+      if (Date.now() - lastSyncAt >= staleMs) {
+        void load();
+      }
+    }, 2500);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);
+      window.removeEventListener("focus", onFocus);
       stream?.close();
       if (timer !== undefined) window.clearInterval(timer);
     };

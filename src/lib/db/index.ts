@@ -13,9 +13,9 @@ export const sql = databaseUrl
       {
         ssl: "require",
         prepare: false,
-        max: 5,
+        max: 15,
         idle_timeout: 20,
-        connect_timeout: 5,
+        connect_timeout: 10,
         connection: { application_name: "sayless-nextjs" },
       },
     ))
