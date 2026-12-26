@@ -41,9 +41,20 @@ type GameData = {
     answer?: string;
     explanation?: string;
   } | null;
+  preloaded: {
+    id: string;
+    targetWord?: string;
+    forbiddenWords?: string[];
+    category?: string;
+    mode?: string;
+    prompt?: string;
+    choices?: string[] | null;
+    clues?: unknown;
+  }[];
   scores: { id: string; name: string; score: number }[];
   players: { id: string; name: string; teamId: string }[];
   playerId: string;
+  serverNow: number;
 };
 
 export function PlayRoom({
@@ -58,6 +69,7 @@ export function PlayRoom({
   const [data, setData] = useState<GameData | null>(null);
   const [error, setError] = useState("");
   const [clock, setClock] = useState(() => Date.now());
+  const [clockOffset, setClockOffset] = useState(0);
   const [busy, setBusy] = useState(false);
   const [pendingAction, setPendingAction] = useState<
     "correct" | "skip" | "forbidden" | "answer" | null
@@ -75,6 +87,7 @@ export function PlayRoom({
       throw new Error("Game service returned an empty response. Please retry.");
     if (!response.ok)
       throw new Error(next.error ?? "Could not load game state.");
+    setClockOffset(next.serverNow - Date.now());
     setData(next);
     if (next.turn?.id !== turnIdRef.current) {
       turnIdRef.current = next.turn?.id ?? null;
@@ -127,14 +140,17 @@ export function PlayRoom({
     ? new Date(data.turn.startedAt).getTime()
     : (initialCountdownUntil ?? 0);
   const countdownLeft = countdownTarget
-    ? Math.max(0, Math.ceil((countdownTarget - clock) / 1000))
+    ? Math.max(0, Math.ceil((countdownTarget - (clock + clockOffset)) / 1000))
     : 0;
   const secondsLeft = data?.turn
     ? Math.max(
         0,
         Math.ceil(
           (new Date(data.turn.endsAt).getTime() -
-            Math.max(clock, new Date(data.turn.startedAt).getTime())) /
+            Math.max(
+              clock + clockOffset,
+              new Date(data.turn.startedAt).getTime(),
+            )) /
             1000,
         ),
       )
@@ -167,6 +183,37 @@ export function PlayRoom({
       setPendingAction(action);
       setError("");
       const previousData = data;
+      const nextPrompt = data.preloaded[0];
+      const nextContentId = nextPrompt?.id;
+      if (nextPrompt) {
+        setData((current) =>
+          current
+            ? {
+                ...current,
+                card:
+                  data.game.mode === "classic"
+                    ? {
+                        id: nextPrompt.id,
+                        targetWord: nextPrompt.targetWord ?? "",
+                        forbiddenWords: nextPrompt.forbiddenWords ?? [],
+                        category: nextPrompt.category ?? "General",
+                      }
+                    : null,
+                question:
+                  data.game.mode !== "classic"
+                    ? {
+                        id: nextPrompt.id,
+                        mode: nextPrompt.mode ?? data.game.mode,
+                        prompt: nextPrompt.prompt ?? "",
+                        choices: nextPrompt.choices ?? null,
+                        clues: nextPrompt.clues,
+                      }
+                    : null,
+                preloaded: current.preloaded.slice(1),
+              }
+            : current,
+        );
+      }
       if (data.game.mode === "classic" || data.game.mode === "message_taboo") {
         const delta =
           action === "correct" ? 1 : action === "forbidden" ? -1 : 0;
@@ -192,6 +239,7 @@ export function PlayRoom({
           body: JSON.stringify({
             action,
             answer,
+            nextContentId,
             idempotencyKey: crypto.randomUUID(),
           }),
         });
@@ -202,6 +250,7 @@ export function PlayRoom({
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
         if (result?.state) {
+          setClockOffset(result.state.serverNow - Date.now());
           setData(result.state);
           if (result.state.turn?.id !== turnIdRef.current) {
             turnIdRef.current = result.state.turn?.id ?? null;

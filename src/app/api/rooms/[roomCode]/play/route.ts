@@ -17,6 +17,7 @@ const actionSchema = z
     action: z.enum(["correct", "skip", "forbidden", "answer"]),
     answer: z.string().trim().max(180).optional(),
     idempotencyKey: z.string().uuid(),
+    nextContentId: z.string().uuid().optional(),
   })
   .superRefine((value, context) => {
     if (value.action === "answer" && !value.answer)
@@ -54,10 +55,19 @@ async function fetchPlayState(code: string, playerId: string) {
   );
   let card = null;
   let question: Record<string, unknown> | null = null;
+  let preloaded: Record<string, unknown>[] = [];
   if (
     turn?.roundMode === "classic" &&
     (turn.activePlayerId === playerId || isOpposingTeam)
   ) {
+    preloaded = await sql`
+      select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
+             coalesce(cat.name, 'General') as category
+      from public.taboo_cards c
+      left join public.taboo_categories cat on cat.id = c.category_id
+      where c.status = 'published' and c.id <> ${turn.cardId}::uuid
+      order by random() limit 30
+    `;
     card = await sql.begin(async (tx) => {
       const [round] =
         await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;
@@ -84,6 +94,15 @@ async function fetchPlayState(code: string, playerId: string) {
     });
   }
   if (turn?.questionId) {
+    preloaded = await sql`
+      select id, mode, prompt,
+             case when mode = 'message_taboo' and ${turn.activePlayerId !== playerId} then null else choices end as choices,
+             clues
+      from public.message_questions
+      where mode = ${turn.roundMode} and active = true and review_status = 'published'
+        and id <> ${turn.questionId}::uuid
+      order by random() limit 30
+    `;
     const [row] =
       await sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`;
     if (row)
@@ -144,9 +163,11 @@ async function fetchPlayState(code: string, playerId: string) {
         : null,
       card,
       question,
+      preloaded,
       scores: scoreRows,
       players,
       playerId,
+      serverNow: Date.now(),
     },
   };
 }
@@ -302,12 +323,6 @@ export async function PATCH(request: Request, context: Context) {
         await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},-1,'forbidden',${event.id})`;
         if (opponentTabooCall) {
           await notifyRoom(tx, game.room_id, "TABOO_CALLED");
-          return {
-            ok: true,
-            penalized: true,
-            roomId: game.room_id as string,
-            eventName: "TABOO_CALLED",
-          };
         }
       }
 
@@ -316,8 +331,11 @@ export async function PATCH(request: Request, context: Context) {
           ? JSON.parse(game.settings)
           : game.settings;
       if (!timedOut) {
-        const [nextContent] =
-          activeMode === "classic"
+        const [nextContent] = input.nextContentId
+          ? activeMode === "classic"
+            ? await tx`select id from public.taboo_cards where id=${input.nextContentId} and status='published'`
+            : await tx`select id from public.message_questions where id=${input.nextContentId} and mode=${activeMode} and active=true and review_status='published'`
+          : activeMode === "classic"
             ? await tx`select id from public.taboo_cards where status='published' order by random() limit 1`
             : await tx`select id from public.message_questions where mode=${activeMode} and active=true and review_status='published' order by random() limit 1`;
         if (!nextContent) {
