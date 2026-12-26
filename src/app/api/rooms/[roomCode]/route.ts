@@ -1,0 +1,403 @@
+import { z } from "zod";
+import { sql } from "@/lib/db";
+import { canJoinRoom, normalizeRoomCode } from "@/features/game-engine/rules";
+import {
+  assertSameOrigin,
+  getCurrentGuest,
+  getOrCreateGuest,
+  setGuestCookie,
+} from "@/features/rooms/session";
+import { notifyRoom } from "@/lib/realtime/room-events";
+import { MESSAGE_MODES } from "@/features/message/ingestion";
+
+export const runtime = "nodejs";
+
+type Context = { params: Promise<{ roomCode: string }> };
+const joinSchema = z.object({
+  displayName: z.string().trim().min(1).max(24),
+  avatarKey: z
+    .enum(["sun", "moon", "leaf", "star", "wave", "bolt"])
+    .default("sun"),
+});
+const updateSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("ready"), ready: z.boolean() }),
+  z.object({ action: z.literal("lock"), locked: z.boolean() }),
+  z.object({ action: z.literal("approve"), playerId: z.string().uuid() }),
+  z.object({ action: z.literal("kick"), playerId: z.string().uuid() }),
+  z.object({ action: z.literal("start") }),
+  z.object({ action: z.literal("rematch") }),
+]);
+
+async function roomCode(context: Context) {
+  const { roomCode: raw } = await context.params;
+  const normalized = normalizeRoomCode(raw);
+  if (!/^[A-HJ-NP-Z2-9]{6}$/.test(normalized)) return null;
+  return normalized;
+}
+
+export async function GET(_request: Request, context: Context) {
+  if (!sql)
+    return Response.json(
+      { error: "Room service is not configured." },
+      { status: 503 },
+    );
+  const code = await roomCode(context);
+  if (!code)
+    return Response.json({ error: "Room not found." }, { status: 404 });
+  const guest = await getCurrentGuest();
+  const [room] = await sql`
+    select r.id, r.code, r.game_section as "gameSection", r.status, r.join_policy as "joinPolicy", r.visibility,
+      r.max_players as "maxPlayers", r.settings, r.host_player_id = ${guest?.playerId ?? null}::uuid as "isHost",
+      coalesce(json_agg(json_build_object('id', p.id, 'name', p.display_name, 'avatar', p.avatar_key,
+        'role', m.role, 'ready', m.ready, 'status', m.status, 'teamId', m.team_id,
+        'teamName', t.name, 'teamColor', t.colour_key) order by m.joined_at)
+        filter (where m.id is not null and m.status in ('active','pending')), '[]'::json) as players
+    from public.rooms r
+    left join public.room_members m on m.room_id = r.id
+    left join public.profiles p on p.id = m.player_id
+    left join public.teams t on t.id = m.team_id
+    where r.code = ${code} and r.expires_at > now()
+    group by r.id
+  `;
+  if (!room)
+    return Response.json(
+      { error: "Room not found or expired." },
+      { status: 404 },
+    );
+  const isMember =
+    guest &&
+    room.players.some(
+      (player: { id: string; status: string }) =>
+        player.id === guest.playerId && player.status === "active",
+    );
+  if (!isMember && room.visibility !== "public")
+    return Response.json(
+      { error: "Join this room to see its players." },
+      { status: 403 },
+    );
+  if (
+    !isMember &&
+    guest &&
+    room.players.some(
+      (player: { id: string; status: string }) =>
+        player.id === guest.playerId && player.status === "pending",
+    )
+  ) {
+    return Response.json(
+      {
+        pending: true,
+        room: { code: room.code, status: room.status },
+        playerId: guest.playerId,
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  const safeRoom =
+    isMember || (guest && room.host_player_id === guest.playerId)
+      ? room
+      : {
+          code: room.code,
+          gameSection: room.gameSection,
+          status: room.status,
+          maxPlayers: room.maxPlayers,
+          players: [],
+        };
+  return Response.json(
+    { room: safeRoom, playerId: guest?.playerId ?? null },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+export async function POST(request: Request, context: Context) {
+  try {
+    assertSameOrigin(request);
+    if (!sql)
+      return Response.json(
+        { error: "Room service is not configured." },
+        { status: 503 },
+      );
+    const code = await roomCode(context);
+    if (!code)
+      return Response.json(
+        { error: "Enter a valid six-character room code." },
+        { status: 400 },
+      );
+    const input = joinSchema.parse(await request.json());
+    const guest = await getOrCreateGuest(input.displayName, input.avatarKey);
+
+    const outcome = await sql.begin(async (tx) => {
+      const [room] =
+        await tx`select id, status, join_policy, max_players, host_player_id from public.rooms where code = ${code} and expires_at > now() for update`;
+      if (!room) return { error: "Room not found or expired.", status: 404 };
+      const [existing] =
+        await tx`select id, status from public.room_members where room_id = ${room.id} and player_id = ${guest.playerId}`;
+      if (existing?.status === "active") return { ok: true };
+      const [countRow] =
+        await tx`select count(*)::int as count from public.room_members where room_id = ${room.id} and status in ('active','pending')`;
+      const canJoin = canJoinRoom({
+        count: countRow.count,
+        maxPlayers: room.max_players,
+        status:
+          room.status === "locked"
+            ? "locked"
+            : room.status === "ended"
+              ? "ended"
+              : "open",
+        policy: room.join_policy,
+      });
+      if (!canJoin.allowed && canJoin.reason !== "approval") {
+        const error =
+          canJoin.reason === "full"
+            ? "This room is full."
+            : canJoin.reason === "locked"
+              ? "This room is locked."
+              : "This room has ended.";
+        return { error, status: 409 };
+      }
+      const [teams] = await tx`
+        select t.id from public.teams t
+        left join public.room_members m on m.team_id = t.id and m.status = 'active'
+        where t.room_id = ${room.id}
+        group by t.id, t.sort_order
+        order by count(m.id), t.sort_order
+        limit 1
+      `;
+      const membershipStatus =
+        canJoin.reason === "approval" ? "pending" : "active";
+      if (existing) {
+        await tx`update public.room_members set status = ${membershipStatus}, role = 'player', team_id = ${teams?.id ?? null}, joined_at = now(), left_at = null, ready = false where id = ${existing.id}`;
+      } else {
+        await tx`insert into public.room_members (room_id, player_id, role, team_id, status) values (${room.id}, ${guest.playerId}, 'player', ${teams?.id ?? null}, ${membershipStatus})`;
+      }
+      await notifyRoom(
+        tx,
+        room.id,
+        membershipStatus === "pending" ? "PLAYER_WAITING" : "PLAYER_JOINED",
+      );
+      return membershipStatus === "pending" ? { pending: true } : { ok: true };
+    });
+
+    await setGuestCookie(guest.token);
+    if ("error" in outcome)
+      return Response.json(
+        { error: outcome.error },
+        { status: outcome.status },
+      );
+    return Response.json(outcome, {
+      status: "pending" in outcome ? 202 : 200,
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (error) {
+    if (error instanceof z.ZodError)
+      return Response.json(
+        { error: "Enter a nickname of 1 to 24 characters." },
+        { status: 400 },
+      );
+    if (error instanceof Error && error.message === "INVALID_ORIGIN")
+      return Response.json(
+        { error: "Request origin rejected." },
+        { status: 403 },
+      );
+    return Response.json(
+      { error: "Room service could not complete this request." },
+      { status: 503 },
+    );
+  }
+}
+
+export async function PATCH(request: Request, context: Context) {
+  try {
+    assertSameOrigin(request);
+    if (!sql)
+      return Response.json(
+        { error: "Room service is not configured." },
+        { status: 503 },
+      );
+    const guest = await getCurrentGuest();
+    if (!guest)
+      return Response.json(
+        { error: "Your guest session expired. Join the room again." },
+        { status: 401 },
+      );
+    const code = await roomCode(context);
+    if (!code)
+      return Response.json({ error: "Room not found." }, { status: 404 });
+    const input = updateSchema.parse(await request.json());
+    const outcome = await sql.begin(async (tx) => {
+      const [room] =
+        await tx`select id, host_player_id, game_section, status, settings from public.rooms where code = ${code} and expires_at > now() for update`;
+      if (!room) return { error: "Room not found or expired.", status: 404 };
+      const [member] =
+        await tx`select id, status from public.room_members where room_id = ${room.id} and player_id = ${guest.playerId} for update`;
+      if (!member || member.status !== "active")
+        return {
+          error: "Join the room before changing its state.",
+          status: 403,
+        };
+      if (input.action === "ready") {
+        await tx`update public.room_members set ready = ${input.ready}, last_seen_at = now() where id = ${member.id}`;
+        await notifyRoom(tx, room.id, "PLAYER_READY_CHANGED");
+        return { ok: true };
+      }
+      if (room.host_player_id !== guest.playerId)
+        return { error: "Only the host can do that.", status: 403 };
+      if (input.action === "rematch") {
+        if (room.status !== "results")
+          return {
+            error: "A rematch is available after the results screen.",
+            status: 409,
+          };
+        await tx`update public.games set status='ended',ended_at=coalesce(ended_at,now()) where room_id=${room.id} and status='results'`;
+        await tx`update public.room_members set ready=false where room_id=${room.id} and status='active'`;
+        await tx`update public.rooms set status='lobby' where id=${room.id}`;
+        await notifyRoom(tx, room.id, "REMATCH_STARTED");
+        return { ok: true };
+      }
+      if (input.action === "lock") {
+        if (!["lobby", "locked"].includes(room.status))
+          return {
+            error: "Room settings are frozen after the game starts.",
+            status: 409,
+          };
+        await tx`update public.rooms set status = ${input.locked ? "locked" : "lobby"} where id = ${room.id}`;
+        await notifyRoom(
+          tx,
+          room.id,
+          input.locked ? "ROOM_LOCKED" : "ROOM_UNLOCKED",
+        );
+        return { ok: true };
+      }
+      if (input.action === "start") {
+        if (room.status !== "lobby")
+          return { error: "Unlock the room before starting.", status: 409 };
+        const [players] =
+          await tx`select count(*)::int as count from public.room_members where room_id = ${room.id} and status = 'active'`;
+        if (players.count < 2)
+          return {
+            error: "At least two players must join before the game can start.",
+            status: 409,
+          };
+        const settings =
+          typeof room.settings === "string"
+            ? JSON.parse(room.settings)
+            : room.settings;
+        const messageMode = settings?.messageMode || "guess_sermon";
+        const battleModes = MESSAGE_MODES;
+        const sermonBattles =
+          room.game_section === "MESSAGE" && messageMode === "sermon_battles";
+        const initialMessageMode = sermonBattles ? battleModes[0] : messageMode;
+        let initialQuestionId: string | null = null;
+        if (room.game_section === "TABOO") {
+          const [content] =
+            await tx`select count(*)::int as count from public.taboo_cards where status = 'published'`;
+          if (!content.count)
+            return {
+              error:
+                "No reviewed TABOO cards are published yet. Ask an editor to review and publish cards at /admin/cards.",
+              status: 409,
+            };
+        } else {
+          if (sermonBattles) {
+            const availableModes = await tx`
+              select mode from public.message_questions
+              where mode = any(${tx.array([...battleModes], 25)})
+                and active = true and review_status = 'published'
+              group by mode
+            `;
+            const available = new Set(
+              availableModes.map((row) => row.mode as string),
+            );
+            const missingModes = battleModes.filter(
+              (mode) => !available.has(mode),
+            );
+            if (missingModes.length > 0)
+              return {
+                error: `Sermon Battles needs at least one published question for each mode. Missing: ${missingModes.join(", ")}.`,
+                status: 409,
+              };
+          }
+          const [content] =
+            await tx`select id from public.message_questions where mode=${initialMessageMode} and active=true and review_status='published' order by random() limit 1`;
+          if (!content)
+            return {
+              error: `No reviewed ${messageMode.replaceAll("_", " ")} questions are published yet. Add and review questions before starting.`,
+              status: 409,
+            };
+          initialQuestionId = content.id;
+        }
+        const [teams] =
+          await tx`select id from public.teams where room_id = ${room.id} order by sort_order`;
+        const [secondTeam] =
+          await tx`select id from public.teams where room_id=${room.id} order by sort_order offset 1 limit 1`;
+        const [activePlayer] =
+          await tx`select player_id from public.room_members where room_id=${room.id} and team_id=${teams.id} and status='active' order by joined_at limit 1`;
+        const [otherTeamPlayer] = secondTeam
+          ? await tx`select player_id from public.room_members where room_id=${room.id} and team_id=${secondTeam.id} and status='active' order by joined_at limit 1`
+          : [undefined];
+        const [card] =
+          room.game_section === "TABOO"
+            ? await tx`select id from public.taboo_cards where status = 'published' order by random() limit 1`
+            : [undefined];
+        if (
+          !activePlayer ||
+          !otherTeamPlayer ||
+          (room.game_section === "TABOO" && !card)
+        )
+          return {
+            error: "The first turn could not be prepared.",
+            status: 409,
+          };
+        const turnSeconds = Math.max(
+          30,
+          Math.min(180, Number(settings?.turnSeconds) || 60),
+        );
+        const [game] =
+          await tx`insert into public.games (room_id, mode, status, current_round, settings, started_at) values (${room.id}, ${room.game_section === "TABOO" ? "classic" : messageMode}, 'playing', 1, ${JSON.stringify({ ...settings, maxRounds: sermonBattles ? battleModes.length : players.count })}::jsonb, now()) returning id`;
+        const firstTeamPlayer = {
+          player_id: activePlayer.player_id,
+          team_id: teams.id,
+        };
+        const [round] =
+          await tx`insert into public.rounds (game_id, round_number, mode, status, started_at, settings) values (${game.id}, 1, ${room.game_section === "TABOO" ? "classic" : initialMessageMode}, 'active', now(), ${JSON.stringify(room.game_section === "TABOO" ? { cardId: card?.id } : { questionId: initialQuestionId })}::jsonb) returning id`;
+        await tx`insert into public.turns (round_id, team_id, active_player_id, started_at, ends_at, turn_order) values (${round.id}, ${firstTeamPlayer.team_id}, ${firstTeamPlayer.player_id}, now(), now() + ${turnSeconds} * interval '1 second', 1)`;
+        await tx`update public.rooms set status = 'playing' where id = ${room.id}`;
+        await notifyRoom(tx, room.id, "GAME_STARTED");
+        return { ok: true, gameId: game.id };
+      }
+      if (room.status !== "lobby")
+        return { error: "This room is no longer in the lobby.", status: 409 };
+      if (input.action === "approve") {
+        const [approved] =
+          await tx`update public.room_members set status = 'active', ready = false, last_seen_at = now() where room_id = ${room.id} and player_id = ${input.playerId} and status = 'pending' returning id`;
+        return approved
+          ? (await notifyRoom(tx, room.id, "PLAYER_APPROVED"), { ok: true })
+          : { error: "That player is no longer waiting.", status: 409 };
+      }
+      if (input.playerId === guest.playerId)
+        return { error: "You cannot remove yourself as host.", status: 400 };
+      const [removed] =
+        await tx`update public.room_members set status = 'removed', left_at = now(), ready = false where room_id = ${room.id} and player_id = ${input.playerId} and status in ('active','pending') returning id`;
+      return removed
+        ? (await notifyRoom(tx, room.id, "PLAYER_REMOVED"), { ok: true })
+        : { error: "That player is no longer in the room.", status: 404 };
+    });
+    if ("error" in outcome)
+      return Response.json(
+        { error: outcome.error },
+        { status: outcome.status },
+      );
+    return Response.json(outcome, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    if (error instanceof z.ZodError)
+      return Response.json({ error: "Invalid room action." }, { status: 400 });
+    if (error instanceof Error && error.message === "INVALID_ORIGIN")
+      return Response.json(
+        { error: "Request origin rejected." },
+        { status: 403 },
+      );
+    return Response.json(
+      { error: "Room service could not complete this request." },
+      { status: 503 },
+    );
+  }
+}

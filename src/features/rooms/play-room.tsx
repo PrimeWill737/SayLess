@@ -1,0 +1,440 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ReportControl } from "@/features/rooms/report-control";
+import { PageSkeleton } from "@/components/loaders";
+
+type GameData = {
+  game: {
+    id: string;
+    mode: string;
+    playlistMode: string;
+    status: string;
+    currentRound: number;
+    maxRounds: number;
+  };
+  turn: {
+    id: string;
+    teamName: string;
+    activePlayerId: string;
+    activePlayerName: string;
+    startedAt: string;
+    endsAt: string;
+    status: string;
+    isDescriber: boolean;
+  } | null;
+  card: {
+    id: string;
+    targetWord: string;
+    forbiddenWords: string[];
+    category: string;
+  } | null;
+  question: {
+    id: string;
+    mode: string;
+    prompt: string;
+    choices: string[] | null;
+    clues?: unknown;
+    forbiddenWords?: string[] | null;
+    answer?: string;
+    explanation?: string;
+  } | null;
+  scores: { id: string; name: string; score: number }[];
+  players: { id: string; name: string; teamId: string }[];
+  playerId: string;
+};
+
+export function PlayRoom({
+  roomCode,
+  isHost,
+}: {
+  roomCode: string;
+  isHost: boolean;
+}) {
+  const [data, setData] = useState<GameData | null>(null);
+  const [error, setError] = useState("");
+  const [clock, setClock] = useState(() => Date.now());
+  const [busy, setBusy] = useState(false);
+  const [answerInput, setAnswerInput] = useState("");
+  const timeoutSent = useRef(false);
+
+  const refresh = useCallback(async () => {
+    const response = await fetch(`/api/rooms/${roomCode}/play`, {
+      cache: "no-store",
+    });
+    const next = await response.json();
+    if (!response.ok)
+      throw new Error(next.error ?? "Could not load game state.");
+    setData(next);
+    if (next.turn?.id !== data?.turn?.id) timeoutSent.current = false;
+    setError("");
+  }, [roomCode, data?.turn?.id]);
+
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        await refresh();
+      } catch (cause) {
+        if (alive)
+          setError(
+            cause instanceof Error ? cause.message : "Connection interrupted.",
+          );
+      }
+    };
+    void poll();
+    const stream = new EventSource(`/api/rooms/${roomCode}/events`);
+    const onRoomEvent = () => void poll();
+    stream.addEventListener("room", onRoomEvent);
+    const timer = window.setInterval(() => void poll(), 15000);
+    return () => {
+      alive = false;
+      stream.removeEventListener("room", onRoomEvent);
+      stream.close();
+      window.clearInterval(timer);
+    };
+  }, [refresh, roomCode]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, []);
+  const secondsLeft = data?.turn
+    ? Math.max(
+        0,
+        Math.ceil((new Date(data.turn.endsAt).getTime() - clock) / 1000),
+      )
+    : 0;
+
+  const submit = useCallback(
+    async (
+      action: "correct" | "skip" | "forbidden" | "answer",
+      answer?: string,
+    ) => {
+      if (
+        busy ||
+        !data?.turn ||
+        (!data.turn.isDescriber && !(action === "skip" && secondsLeft === 0))
+      )
+        return;
+      setBusy(true);
+      try {
+        const response = await fetch(`/api/rooms/${roomCode}/play`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            answer,
+            idempotencyKey: crypto.randomUUID(),
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok)
+          throw new Error(result.error ?? "Turn action failed.");
+        await refresh();
+        setAnswerInput("");
+      } catch (cause) {
+        setError(
+          cause instanceof Error ? cause.message : "Turn action failed.",
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, data, refresh, roomCode, secondsLeft],
+  );
+
+  useEffect(() => {
+    if (
+      secondsLeft === 0 &&
+      data?.turn &&
+      data.game.status === "playing" &&
+      !timeoutSent.current &&
+      !busy
+    ) {
+      timeoutSent.current = true;
+      void submit("skip");
+    }
+  }, [busy, data, secondsLeft, submit]);
+
+  if (!data)
+    return error ? (
+      <section className="room-panel" aria-live="polite">
+        {error}
+      </section>
+    ) : (
+      <PageSkeleton variant="room" label="Loading game…" />
+    );
+  const sortedScores = [...data.scores].sort((a, b) => b.score - a.score);
+  const winningScore = sortedScores[0]?.score;
+  const tied =
+    sortedScores.filter((team) => team.score === winningScore).length > 1;
+
+  if (data.game.status === "results")
+    return (
+      <section className="room-panel game-results">
+        <div className="eyebrow">GAME COMPLETE</div>
+        <h1>
+          {tied
+            ? "A close finish."
+            : `${sortedScores[0]?.name ?? "Your teams"} win!`}
+        </h1>
+        <p>Final score</p>
+        <div className="scoreboard">
+          {sortedScores.map((team) => (
+            <div className="score-row" key={team.id}>
+              <strong>{team.name}</strong>
+              <b>{team.score}</b>
+            </div>
+          ))}
+        </div>
+        {data.question?.answer && (
+          <div className="revealed-answer">
+            <strong>Answer:</strong> {data.question.answer}
+            {data.question.explanation && <p>{data.question.explanation}</p>}
+          </div>
+        )}
+        {isHost ? (
+          <button
+            className="button button-dark"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              const response = await fetch(`/api/rooms/${roomCode}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "rematch" }),
+              });
+              if (response.ok) window.location.reload();
+              else {
+                const result = await response.json();
+                setError(result.error ?? "Could not start rematch.");
+                setBusy(false);
+              }
+            }}
+          >
+            Rematch with this room
+          </button>
+        ) : (
+          <p>Waiting for the host to start a rematch.</p>
+        )}
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
+      </section>
+    );
+
+  const messageGame = data.game.mode !== "classic";
+  return (
+    <section className="room-panel game-panel">
+      <div className="game-panel-top">
+        <div>
+          <div className="eyebrow">
+            {messageGame
+              ? data.game.playlistMode === "sermon_battles"
+                ? "THE MESSAGE · SERMON BATTLES"
+                : "THE MESSAGE"
+              : "TABOO"}{" "}
+            · ROUND {data.game.currentRound} OF {data.game.maxRounds}
+          </div>
+          <h1>
+            {data.turn?.isDescriber
+              ? "Your turn."
+              : `${data.turn?.activePlayerName ?? "A teammate"} is playing.`}
+          </h1>
+        </div>
+        <div
+          className={`game-timer ${secondsLeft <= 10 ? "timer-low" : ""}`}
+          aria-live="off"
+        >
+          {secondsLeft}
+          <small>SEC</small>
+        </div>
+      </div>
+      <div className="scoreboard">
+        {sortedScores.map((team) => (
+          <div className="score-row" key={team.id}>
+            <strong>{team.name}</strong>
+            <b>{team.score}</b>
+          </div>
+        ))}
+      </div>
+      {messageGame && data.question ? (
+        <div className="active-word-card message-question-card">
+          <small>{data.question.mode.replaceAll("_", " ")}</small>
+          <h2>{data.question.prompt}</h2>
+          {data.question.mode === "guess_sermon" &&
+          data.turn?.isDescriber &&
+          Array.isArray(data.question.clues) ? (
+            <>
+              <small>CLUE {data.question.clues.length} OF 4</small>
+              <ol className="message-clues">
+                {(data.question.clues as string[]).map((clue, index) => (
+                  <li key={index}>{clue}</li>
+                ))}
+              </ol>
+            </>
+          ) : null}
+          {data.question.choices?.length &&
+          data.turn?.isDescriber &&
+          data.question.mode !== "message_taboo" ? (
+            <fieldset className="answer-choices">
+              <legend>Choose your answer</legend>
+              {data.question.choices.map((choice) => (
+                <label key={choice}>
+                  <input
+                    type="radio"
+                    name="message-choice"
+                    value={choice}
+                    checked={answerInput === choice}
+                    onChange={() => setAnswerInput(choice)}
+                  />{" "}
+                  {choice}
+                </label>
+              ))}
+            </fieldset>
+          ) : null}
+          {data.question.mode === "message_taboo" &&
+          data.turn?.isDescriber &&
+          data.question.answer ? (
+            <>
+              <div className="forbidden-words">
+                <strong>{data.question.answer}</strong>
+              </div>
+              <div className="forbidden-words">
+                {data.question.forbiddenWords?.map((word) => (
+                  <span key={word}>{word}</span>
+                ))}
+              </div>
+            </>
+          ) : null}
+          <ReportControl
+            roomCode={roomCode}
+            type="message_question"
+            targetId={data.question.id}
+          />
+        </div>
+      ) : data.turn?.isDescriber && data.card ? (
+        <div className="active-word-card">
+          <small>{data.card.category}</small>
+          <h2>{data.card.targetWord}</h2>
+          <div className="forbidden-words">
+            {data.card.forbiddenWords.map((word) => (
+              <span key={word}>{word}</span>
+            ))}
+          </div>
+          <p>Help your team guess the word. Avoid the words above.</p>
+          <ReportControl
+            roomCode={roomCode}
+            type="taboo_card"
+            targetId={data.card.id}
+          />
+        </div>
+      ) : (
+        <div className="waiting-word-card">
+          <span className="live-dot" /> {data.turn?.teamName} team is up. Keep
+          the word secret and listen to the clues.
+        </div>
+      )}
+      {data.turn?.isDescriber &&
+        messageGame &&
+        data.game.mode === "message_taboo" && (
+          <div className="game-actions">
+            <button
+              className="button button-dark"
+              disabled={busy || secondsLeft === 0}
+              onClick={() => void submit("correct")}
+            >
+              Correct +1
+            </button>
+            <button
+              className="button button-outline"
+              disabled={busy}
+              onClick={() => void submit("skip")}
+            >
+              Skip
+            </button>
+            <button
+              className="button button-outline"
+              disabled={busy}
+              onClick={() => void submit("forbidden")}
+            >
+              Forbidden word
+            </button>
+          </div>
+        )}
+      {data.turn?.isDescriber &&
+        messageGame &&
+        data.game.mode !== "message_taboo" && (
+          <form
+            className="game-answer-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit("answer", answerInput);
+            }}
+          >
+            <label htmlFor="game-answer">YOUR ANSWER</label>
+            {data.question?.choices?.length ? null : (
+              <input
+                id="game-answer"
+                value={answerInput}
+                onChange={(event) => setAnswerInput(event.target.value)}
+                maxLength={180}
+                disabled={busy || secondsLeft === 0}
+                autoComplete="off"
+              />
+            )}
+            <button
+              className="button button-dark"
+              disabled={busy || secondsLeft === 0 || !answerInput.trim()}
+            >
+              Submit answer
+            </button>
+            <button
+              type="button"
+              className="button button-outline"
+              disabled={busy}
+              onClick={() => void submit("skip")}
+            >
+              Skip
+            </button>
+          </form>
+        )}
+      {data.turn?.isDescriber && !messageGame && (
+        <div className="game-actions">
+          <button
+            className="button button-dark"
+            disabled={busy}
+            onClick={() => void submit("correct")}
+          >
+            Correct +1
+          </button>
+          <button
+            className="button button-outline"
+            disabled={busy}
+            onClick={() => void submit("skip")}
+          >
+            Skip
+          </button>
+          <button
+            className="button button-outline"
+            disabled={busy}
+            onClick={() => void submit("forbidden")}
+          >
+            Forbidden word
+          </button>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
+      <p className="room-refresh-note">
+        Game state is server-scored and refreshes automatically.
+      </p>
+    </section>
+  );
+}

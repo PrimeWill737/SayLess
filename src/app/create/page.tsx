@@ -1,0 +1,40 @@
+import Image from "next/image";
+import Link from "next/link";
+import { CreateRoomForm } from "@/features/rooms/create-room-form";
+
+export const metadata = { title: "Start a room — SAYLESS" };
+
+export default function CreatePage() {
+  return (
+    <main className="flow-shell">
+      <header className="flow-nav">
+        <Link className="wordmark" href="/" aria-label="SAYLESS home">
+          <Image
+            src="/sayless-logo.png"
+            alt="SAYLESS — Play, learn, connect"
+            width={2048}
+            height={665}
+            className="sayless-logo"
+            priority
+          />
+        </Link>
+        <Link href="/">← Back home</Link>
+      </header>
+      <section className="flow-card">
+        <div className="eyebrow">
+          <span className="live-dot" /> YOUR ROOM STARTS HERE
+        </div>
+        <h1>
+          Bring your
+          <br />
+          <em>people in.</em>
+        </h1>
+        <p>
+          Choose a game and settings. Friends can join with a code; no account
+          is needed.
+        </p>
+        <CreateRoomForm />
+      </section>
+    </main>
+  );
+}

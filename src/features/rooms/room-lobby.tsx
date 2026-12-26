@@ -1,0 +1,271 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { PlayRoom } from "@/features/rooms/play-room";
+import { ReportControl } from "@/features/rooms/report-control";
+import { PageSkeleton } from "@/components/loaders";
+
+type Player = {
+  id: string;
+  name: string;
+  avatar: string;
+  role: string;
+  ready: boolean;
+  status: string;
+  teamName: string | null;
+  teamColor: string | null;
+};
+type Room = {
+  id: string;
+  code: string;
+  gameSection: "TABOO" | "MESSAGE";
+  status: string;
+  joinPolicy: string;
+  visibility: string;
+  maxPlayers: number;
+  isHost: boolean;
+  players: Player[];
+};
+
+export function RoomLobby({ roomCode }: { roomCode: string }) {
+  const [room, setRoom] = useState<Room | null>(null);
+  const [playerId, setPlayerId] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [working, setWorking] = useState(false);
+
+  const refresh = useCallback(async () => {
+    const response = await fetch(`/api/rooms/${roomCode}`, {
+      cache: "no-store",
+    });
+    const data = await response.json();
+    if (!response.ok)
+      throw new Error(data.error ?? "Could not load this room.");
+    if (data.pending)
+      throw new Error("Your request is waiting for the host to approve it.");
+    setRoom(data.room);
+    setPlayerId(data.playerId);
+    setError("");
+  }, [roomCode]);
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        await refresh();
+      } catch (cause) {
+        if (alive)
+          setError(
+            cause instanceof Error ? cause.message : "Room connection lost.",
+          );
+      }
+    };
+    void load();
+    const stream = new EventSource(`/api/rooms/${roomCode}/events`);
+    const onRoomEvent = () => void load();
+    stream.addEventListener("room", onRoomEvent);
+    const timer = window.setInterval(() => void load(), 15000);
+    return () => {
+      alive = false;
+      stream.removeEventListener("room", onRoomEvent);
+      stream.close();
+      window.clearInterval(timer);
+    };
+  }, [refresh, roomCode]);
+
+  async function action(body: Record<string, unknown>) {
+    setWorking(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/rooms/${roomCode}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok)
+        throw new Error(data.error ?? "That action did not work.");
+      await refresh();
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : "Room connection lost.",
+      );
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function copyInvite() {
+    try {
+      await navigator.clipboard.writeText(
+        `${window.location.origin}/join?code=${roomCode}`,
+      );
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setError("Copy was blocked. Share the room code: " + roomCode);
+    }
+  }
+
+  if (error && !room)
+    return (
+      <section className="room-panel">
+        <p role="alert">{error}</p>
+        <a className="button button-dark" href="/join">
+          Join with a different code
+        </a>
+      </section>
+    );
+  if (!room)
+    return <PageSkeleton variant="room" label="Connecting to your room…" />;
+
+  const active = room.players.filter((player) => player.status === "active");
+  const pending = room.players.filter((player) => player.status === "pending");
+  const me = room.players.find((player) => player.id === playerId);
+  if (room.status === "playing" || room.status === "results") {
+    return <PlayRoom roomCode={roomCode} isHost={room.isHost} />;
+  }
+
+  return (
+    <section className="room-panel">
+      <div className="room-panel-heading">
+        <div>
+          <div className="eyebrow">
+            {room.gameSection === "TABOO" ? "TABOO ROOM" : "THE MESSAGE ROOM"}
+          </div>
+          <h1>
+            Room <span>{room.code}</span>
+          </h1>
+        </div>
+        <button
+          type="button"
+          className="button button-outline"
+          onClick={() => void copyInvite()}
+        >
+          {copied ? "Invite copied" : "Copy invite"}
+        </button>
+      </div>
+      <div className="room-presence">
+        <span className="live-dot" /> {active.length} / {room.maxPlayers}{" "}
+        players ·{" "}
+        {room.status === "locked"
+          ? "Room locked"
+          : room.status === "lobby"
+            ? "Waiting in lobby"
+            : "Game in progress"}
+      </div>
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
+      <div className="room-player-grid">
+        {active.map((player) => (
+          <article className="room-player" key={player.id}>
+            <span
+              className={`player-avatar avatar-${player.avatar}`}
+              aria-hidden="true"
+            >
+              {player.name.slice(0, 1).toUpperCase()}
+            </span>
+            <div>
+              <strong>
+                {player.name}
+                {player.id === playerId ? " (you)" : ""}
+              </strong>
+              <small>
+                {player.role === "host"
+                  ? "Host"
+                  : player.ready
+                    ? "Ready"
+                    : "Not ready"}{" "}
+                · {player.teamName ?? "Unassigned"}
+              </small>
+            </div>
+            {room.isHost && player.role !== "host" && (
+              <button
+                className="player-remove"
+                type="button"
+                disabled={working}
+                onClick={() =>
+                  void action({ action: "kick", playerId: player.id })
+                }
+                aria-label={`Remove ${player.name}`}
+              >
+                ×
+              </button>
+            )}
+          </article>
+        ))}
+      </div>
+      {room.isHost && pending.length > 0 && (
+        <section className="pending-players">
+          <h2>Waiting for approval</h2>
+          {pending.map((player) => (
+            <div className="pending-player" key={player.id}>
+              <span>{player.name}</span>
+              <button
+                className="button button-dark"
+                disabled={working}
+                onClick={() =>
+                  void action({ action: "approve", playerId: player.id })
+                }
+              >
+                Approve
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+      <div className="room-actions">
+        {!room.isHost && (
+          <button
+            className="button button-outline"
+            disabled={working || room.status !== "lobby"}
+            onClick={() => void action({ action: "ready", ready: !me?.ready })}
+          >
+            {me?.ready ? "Not ready" : "I’m ready"}
+          </button>
+        )}
+        {room.isHost && room.status === "lobby" && (
+          <button
+            className="button button-outline"
+            disabled={working}
+            onClick={() => void action({ action: "lock", locked: true })}
+          >
+            Lock room
+          </button>
+        )}
+        {room.isHost && room.status === "locked" && (
+          <button
+            className="button button-outline"
+            disabled={working}
+            onClick={() => void action({ action: "lock", locked: false })}
+          >
+            Unlock room
+          </button>
+        )}
+        {room.isHost && room.status === "lobby" && (
+          <>
+            <button
+              className="button button-dark"
+              disabled={working || active.length < 2}
+              onClick={() => void action({ action: "start" })}
+            >
+              Start game
+            </button>
+            <p className="room-host-hint">
+              At least two players and reviewed game content are needed to
+              start.
+            </p>
+          </>
+        )}
+      </div>
+      <p className="room-refresh-note">
+        Room state refreshes automatically. Keep this page open to stay
+        connected.
+      </p>
+      <ReportControl roomCode={roomCode} />
+    </section>
+  );
+}
