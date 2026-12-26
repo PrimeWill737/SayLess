@@ -310,16 +310,45 @@ export async function PATCH(request: Request, context: Context) {
           };
         }
       }
+
+      const settings =
+        typeof game.settings === "string"
+          ? JSON.parse(game.settings)
+          : game.settings;
+      if (!timedOut) {
+        const [nextContent] =
+          activeMode === "classic"
+            ? await tx`select id from public.taboo_cards where status='published' order by random() limit 1`
+            : await tx`select id from public.message_questions where mode=${activeMode} and active=true and review_status='published' order by random() limit 1`;
+        if (!nextContent) {
+          await notifyRoom(tx, game.room_id, "TURN_ADVANCED");
+          return {
+            ok: true,
+            roomId: game.room_id as string,
+            eventName: "TURN_ADVANCED",
+          };
+        }
+        const roundSettings =
+          activeMode === "classic"
+            ? { cardId: nextContent.id }
+            : { questionId: nextContent.id };
+        await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
+        await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
+        return {
+          ok: true,
+          finished: false,
+          sameTurn: true,
+          roomId: game.room_id as string,
+          eventName: "WORD_ADVANCED",
+        };
+      }
+
       await tx`update public.turns set status='ended' where id=${turn.id}`;
       await tx`update public.rounds set status='ended',ended_at=now() where id=${turn.round_id}`;
       const [scores] =
         await tx`select coalesce(max(team_score),0)::int as max_score from (select coalesce(sum(points_delta),0) as team_score from public.score_ledger where game_id=${game.id} group by team_id) totals`;
       const [members] =
         await tx`select count(*)::int as count from public.room_members where room_id=${game.room_id} and status='active'`;
-      const settings =
-        typeof game.settings === "string"
-          ? JSON.parse(game.settings)
-          : game.settings;
       const targetScore = Number(settings?.targetScore) || 10;
       const maxRounds =
         Number(settings?.maxRounds) ||

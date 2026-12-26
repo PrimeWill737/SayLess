@@ -167,10 +167,7 @@ export function PlayRoom({
       setPendingAction(action);
       setError("");
       const previousData = data;
-      if (
-        data.game.mode === "classic" ||
-        data.game.mode === "message_taboo"
-      ) {
+      if (data.game.mode === "classic" || data.game.mode === "message_taboo") {
         const delta =
           action === "correct" ? 1 : action === "forbidden" ? -1 : 0;
         if (delta !== 0) {
@@ -211,7 +208,13 @@ export function PlayRoom({
             timeoutSent.current = false;
           }
         } else {
-          await refresh();
+          void refresh().catch((cause) =>
+            setError(
+              cause instanceof Error
+                ? cause.message
+                : "Could not refresh game state.",
+            ),
+          );
         }
         setAnswerInput("");
       } catch (cause) {
@@ -483,21 +486,39 @@ export function PlayRoom({
               disabled={busy || secondsLeft === 0}
               onClick={() => void submit("correct")}
             >
-              Correct +1
+              {pendingAction === "correct" ? (
+                <>
+                  <FancyLoader /> Correct +1
+                </>
+              ) : (
+                "Correct +1"
+              )}
             </button>
             <button
               className="button button-outline"
               disabled={busy}
               onClick={() => void submit("skip")}
             >
-              Skip
+              {pendingAction === "skip" ? (
+                <>
+                  <FancyLoader /> Skip
+                </>
+              ) : (
+                "Skip"
+              )}
             </button>
             <button
               className="button button-outline"
               disabled={busy}
               onClick={() => void submit("forbidden")}
             >
-              Forbidden word
+              {pendingAction === "forbidden" ? (
+                <>
+                  <FancyLoader /> Forbidden word
+                </>
+              ) : (
+                "Forbidden word"
+              )}
             </button>
           </div>
         )}
@@ -526,7 +547,13 @@ export function PlayRoom({
               className="button button-dark"
               disabled={busy || secondsLeft === 0 || !answerInput.trim()}
             >
-              Submit answer
+              {pendingAction === "answer" ? (
+                <>
+                  <FancyLoader /> Submitting
+                </>
+              ) : (
+                "Submit answer"
+              )}
             </button>
             <button
               type="button"
@@ -534,7 +561,13 @@ export function PlayRoom({
               disabled={busy}
               onClick={() => void submit("skip")}
             >
-              Skip
+              {pendingAction === "skip" ? (
+                <>
+                  <FancyLoader /> Skip
+                </>
+              ) : (
+                "Skip"
+              )}
             </button>
           </form>
         )}
@@ -547,7 +580,7 @@ export function PlayRoom({
           >
             {pendingAction === "correct" ? (
               <>
-                Saving
+                Loading next word
                 <FancyLoader />
               </>
             ) : (
@@ -561,7 +594,7 @@ export function PlayRoom({
           >
             {pendingAction === "skip" ? (
               <>
-                Skipping
+                Loading next word
                 <FancyLoader />
               </>
             ) : (
@@ -575,7 +608,7 @@ export function PlayRoom({
           >
             {pendingAction === "forbidden" ? (
               <>
-                Recording
+                Loading next word
                 <FancyLoader />
               </>
             ) : (
