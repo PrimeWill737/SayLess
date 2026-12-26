@@ -66,9 +66,16 @@ export async function GET(_request: Request, context: Context) {
     sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`,
     sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`,
   ]);
+  const caller = players.find((p) => p.id === guest.playerId);
+  const isOpposingTeam = Boolean(
+    turn && caller?.teamId && caller.teamId !== turn.teamId,
+  );
   let card = null;
   let question: Record<string, unknown> | null = null;
-  if (turn?.roundMode === "classic" && turn.activePlayerId === guest.playerId) {
+  if (
+    turn?.roundMode === "classic" &&
+    (turn.activePlayerId === guest.playerId || isOpposingTeam)
+  ) {
     card = await sql.begin(async (tx) => {
       const [round] =
         await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;

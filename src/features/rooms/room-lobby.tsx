@@ -41,6 +41,8 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [working, setWorking] = useState(false);
+  const [countdownUntil, setCountdownUntil] = useState<number | null>(null);
+  const [countdownNow, setCountdownNow] = useState(() => Date.now());
 
   const refresh = useCallback(async () => {
     const response = await fetch(`/api/rooms/${roomCode}`, {
@@ -90,9 +92,21 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     };
   }, [refresh, roomCode]);
 
+  useEffect(() => {
+    if (!countdownUntil) return;
+    const timer = window.setInterval(() => setCountdownNow(Date.now()), 100);
+    return () => window.clearInterval(timer);
+  }, [countdownUntil]);
+
   async function action(body: Record<string, unknown>) {
     setWorking(true);
     setError("");
+    const isStart = body.action === "start";
+    if (isStart) {
+      const target = Date.now() + 5000;
+      setCountdownNow(Date.now());
+      setCountdownUntil(target);
+    }
     try {
       const response = await fetch(`/api/rooms/${roomCode}`, {
         method: "PATCH",
@@ -104,6 +118,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
         throw new Error(data?.error ?? "That action did not work.");
       await refresh();
     } catch (cause) {
+      if (isStart) setCountdownUntil(null);
       setError(
         cause instanceof Error ? cause.message : "Room connection lost.",
       );
@@ -138,6 +153,10 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
 
   const active = room.players.filter((player) => player.status === "active");
   const pending = room.players.filter((player) => player.status === "pending");
+  const nonHostActive = active.filter((player) => player.role !== "host");
+  const readyCount = nonHostActive.filter((player) => player.ready).length;
+  const everyoneReady =
+    nonHostActive.length > 0 && readyCount === nonHostActive.length;
   const me = room.players.find((player) => player.id === playerId);
   const parsedSettings =
     typeof room.settings === "string"
@@ -151,11 +170,29 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
   const effectiveTurns = computeTotalTurns(active.length, configuredTurns);
   const turnSeconds = Number(parsedSettings.turnSeconds ?? 60);
   if (room.status === "playing" || room.status === "results") {
-    return <PlayRoom roomCode={roomCode} isHost={room.isHost} />;
+    return (
+      <PlayRoom
+        roomCode={roomCode}
+        isHost={room.isHost}
+        initialCountdownUntil={countdownUntil}
+      />
+    );
   }
+  const lobbyCountdownLeft = countdownUntil
+    ? Math.max(0, Math.ceil((countdownUntil - countdownNow) / 1000))
+    : 0;
 
   return (
     <section className="room-panel">
+      {lobbyCountdownLeft > 0 && (
+        <div className="countdown-overlay" role="status" aria-live="assertive">
+          <div className="countdown-card">
+            <div className="eyebrow">GET READY</div>
+            <div className="countdown-number">{lobbyCountdownLeft}</div>
+            <p>Shuffling cards and starting the game…</p>
+          </div>
+        </div>
+      )}
       <div className="room-panel-heading">
         <div>
           <div className="eyebrow">
@@ -327,14 +364,17 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
           <>
             <button
               className="button button-dark"
-              disabled={working || active.length < 2}
+              disabled={working || active.length < 2 || !everyoneReady}
               onClick={() => void action({ action: "start" })}
             >
               Start game
             </button>
             <p className="room-host-hint">
-              At least two players and reviewed game content are needed to
-              start.
+              {active.length < 2
+                ? "At least two players must join before starting."
+                : !everyoneReady
+                  ? `Waiting for everyone to mark Ready (${readyCount}/${nonHostActive.length} ready).`
+                  : `All ${nonHostActive.length} players ready — click Start game to begin.`}
             </p>
           </>
         )}

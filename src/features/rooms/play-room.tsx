@@ -49,9 +49,11 @@ type GameData = {
 export function PlayRoom({
   roomCode,
   isHost,
+  initialCountdownUntil = null,
 }: {
   roomCode: string;
   isHost: boolean;
+  initialCountdownUntil?: number | null;
 }) {
   const [data, setData] = useState<GameData | null>(null);
   const [error, setError] = useState("");
@@ -109,10 +111,23 @@ export function PlayRoom({
     const timer = window.setInterval(() => setClock(Date.now()), 250);
     return () => window.clearInterval(timer);
   }, []);
+  const countdownTarget = data?.turn
+    ? Math.max(
+        new Date(data.turn.startedAt).getTime(),
+        initialCountdownUntil ?? 0,
+      )
+    : (initialCountdownUntil ?? 0);
+  const countdownLeft = countdownTarget
+    ? Math.max(0, Math.ceil((countdownTarget - clock) / 1000))
+    : 0;
   const secondsLeft = data?.turn
     ? Math.max(
         0,
-        Math.ceil((new Date(data.turn.endsAt).getTime() - clock) / 1000),
+        Math.ceil(
+          (new Date(data.turn.endsAt).getTime() -
+            Math.max(clock, new Date(data.turn.startedAt).getTime())) /
+            1000,
+        ),
       )
     : 0;
   const currentPlayer = data?.players.find(
@@ -168,6 +183,7 @@ export function PlayRoom({
 
   useEffect(() => {
     if (
+      countdownLeft === 0 &&
       secondsLeft === 0 &&
       data?.turn &&
       data.game.status === "playing" &&
@@ -177,7 +193,7 @@ export function PlayRoom({
       timeoutSent.current = true;
       void submit("skip");
     }
-  }, [busy, data, secondsLeft, submit]);
+  }, [busy, countdownLeft, data, secondsLeft, submit]);
 
   if (!data)
     return error ? (
@@ -199,6 +215,16 @@ export function PlayRoom({
         >
           Retry
         </button>
+      </section>
+    ) : countdownLeft > 0 ? (
+      <section className="room-panel" aria-live="polite">
+        <div className="countdown-overlay" role="status" aria-live="assertive">
+          <div className="countdown-card">
+            <div className="eyebrow">GET READY</div>
+            <div className="countdown-number">{countdownLeft}</div>
+            <p>Loading your first card…</p>
+          </div>
+        </div>
       </section>
     ) : (
       <PageSkeleton variant="room" label="Loading game…" />
@@ -267,6 +293,19 @@ export function PlayRoom({
   const messageGame = data.game.mode !== "classic";
   return (
     <section className="room-panel game-panel">
+      {countdownLeft > 0 && data.game.status === "playing" && (
+        <div className="countdown-overlay" role="status" aria-live="assertive">
+          <div className="countdown-card">
+            <div className="eyebrow">GET READY</div>
+            <div className="countdown-number">{countdownLeft}</div>
+            <p>
+              {data.turn?.isDescriber
+                ? "You are up first! Get ready to describe."
+                : `${data.turn?.activePlayerName ?? "First player"} is up first!`}
+            </p>
+          </div>
+        </div>
+      )}
       <div className="game-panel-top">
         <div>
           <div className="eyebrow">
@@ -354,7 +393,7 @@ export function PlayRoom({
             targetId={data.question.id}
           />
         </div>
-      ) : data.turn?.isDescriber && data.card ? (
+      ) : (data.turn?.isDescriber || canCallTaboo) && data.card ? (
         <div className="active-word-card">
           <div className="active-word-card-header">
             <small>{data.card.category}</small>
@@ -367,7 +406,11 @@ export function PlayRoom({
                 <span key={word}>{word}</span>
               ))}
             </div>
-            <p>Help your team guess the word. Avoid the words above.</p>
+            <p>
+              {data.turn?.isDescriber
+                ? "Help your team guess the word. Avoid the words above."
+                : `Watch ${data.turn?.activePlayerName ?? "the describer"} closely — tap TABOO if they say a forbidden word.`}
+            </p>
             <ReportControl
               roomCode={roomCode}
               type="taboo_card"

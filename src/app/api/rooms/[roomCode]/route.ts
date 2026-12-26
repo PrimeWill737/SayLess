@@ -325,6 +325,16 @@ export async function PATCH(request: Request, context: Context) {
             error: "At least two players must join before the game can start.",
             status: 409,
           };
+        const [unready] = await tx`
+          select count(*)::int as count
+          from public.room_members
+          where room_id = ${room.id} and status = 'active' and role <> 'host' and ready = false
+        `;
+        if (unready.count > 0)
+          return {
+            error: "Everyone in the room must be ready before starting.",
+            status: 409,
+          };
         const settings =
           typeof room.settings === "string"
             ? JSON.parse(room.settings)
@@ -414,7 +424,7 @@ export async function PATCH(request: Request, context: Context) {
         };
         const [round] =
           await tx`insert into public.rounds (game_id, round_number, mode, status, started_at, settings) values (${game.id}, 1, ${room.game_section === "TABOO" ? "classic" : initialMessageMode}, 'active', now(), ${JSON.stringify(room.game_section === "TABOO" ? { cardId: card?.id } : { questionId: initialQuestionId })}::jsonb) returning id`;
-        await tx`insert into public.turns (round_id, team_id, active_player_id, started_at, ends_at, turn_order) values (${round.id}, ${firstTeamPlayer.team_id}, ${firstTeamPlayer.player_id}, now(), now() + ${turnSeconds} * interval '1 second', 1)`;
+        await tx`insert into public.turns (round_id, team_id, active_player_id, started_at, ends_at, turn_order) values (${round.id}, ${firstTeamPlayer.team_id}, ${firstTeamPlayer.player_id}, now() + interval '5 seconds', now() + ${turnSeconds + 5} * interval '1 second', 1)`;
         await tx`update public.rooms set status = 'playing' where id = ${room.id}`;
         await notifyRoom(tx, room.id, "GAME_STARTED");
         return { ok: true, gameId: game.id };
