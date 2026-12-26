@@ -1366,19 +1366,59 @@ input:focus-visible {
 }
 .answer-choices {
   display: grid;
-  gap: 8px;
-  max-width: 430px;
-  margin: 18px auto 0;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+  max-width: 520px;
+  margin: 20px auto 0;
   padding: 0;
-  list-style: none;
+  border: 0;
   text-align: left;
 }
-.answer-choices li {
-  padding: 10px 12px;
-  border-radius: 5px;
-  background: #fffefa;
-  color: #555c57;
-  font-size: 12px;
+.answer-choices legend {
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  text-align: center;
+  opacity: 0.85;
+}
+.answer-choices label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    transform 0.1s ease;
+}
+.answer-choices label:hover {
+  background: rgba(255, 255, 255, 0.22);
+  border-color: rgba(255, 255, 255, 0.5);
+}
+.answer-choices label:has(input:checked) {
+  background: #fff;
+  border-color: #fff;
+  color: var(--ink);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+}
+.answer-choices input[type="radio"] {
+  accent-color: var(--ink);
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex-shrink: 0;
 }
 .game-answer-form {
   display: flex;

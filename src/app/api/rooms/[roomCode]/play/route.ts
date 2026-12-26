@@ -314,7 +314,11 @@ async function fetchPlayState(
       ...(game.status === "results"
         ? { answer: questionRow.answer, explanation: questionRow.explanation }
         : {}),
-      ...(isDescriber && game.status === "playing" && questionRow.answer
+      ...(isDescriber &&
+      game.status === "playing" &&
+      questionRow.answer &&
+      questionRow.mode !== "who_said_it" &&
+      questionRow.mode !== "message_taboo"
         ? {
             hint: {
               firstLetter: String(questionRow.answer).trim().charAt(0),

@@ -575,7 +575,10 @@ export function PlayRoom({
               ))}
             </fieldset>
           ) : null}
-          {data.turn?.isDescriber && data.question.hint && (
+          {data.turn?.isDescriber &&
+            data.question.hint &&
+            data.question.mode !== "who_said_it" &&
+            data.question.mode !== "message_taboo" && (
             <div className="question-hint-control">
               <button
                 type="button"
