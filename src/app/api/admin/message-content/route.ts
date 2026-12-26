@@ -28,10 +28,15 @@ const createSchema = z.object({
   bibleReference: z.string().trim().max(120).optional(),
   bibleTranslation: z.string().trim().max(80).optional(),
 });
-const reviewSchema = z.object({
-  questionId: z.string().uuid(),
-  action: z.enum(["approve", "publish", "archive", "return"]),
-});
+const reviewSchema = z.discriminatedUnion("action", [
+  z.object({
+    questionId: z.string().uuid(),
+    action: z.enum(["approve", "publish", "archive", "return"]),
+  }),
+  z.object({
+    action: z.enum(["approve_all", "publish_all"]),
+  }),
+]);
 
 async function adminId() {
   if (!sql) return null;
@@ -168,6 +173,52 @@ export async function PATCH(request: Request) {
     if (!reviewerId) return denied();
     const input = reviewSchema.parse(await request.json());
     const result = await sql.begin(async (tx) => {
+      if (input.action === "approve_all") {
+        const candidates =
+          await tx`select q.id,q.mode,q.prompt,q.choices,q.clues,q.canonical_answer,q.version,q.bible_reference as "bibleReference",q.bible_translation as "bibleTranslation",count(qs.id)::int as "sourceCount" from public.message_questions q left join public.question_sources qs on qs.question_id=q.id where q.review_status in ('draft','needs_review') group by q.id for update of q`;
+        let updated = 0;
+        for (const question of candidates) {
+          if (question.sourceCount < 1) continue;
+          const issue = messageQuestionIssue({
+            mode: question.mode,
+            prompt: question.prompt,
+            answer: question.canonical_answer,
+            choices: question.choices ?? [],
+            clues: question.clues ?? [],
+            bibleReference: question.bibleReference,
+            bibleTranslation: question.bibleTranslation,
+          });
+          if (issue) continue;
+          await tx`update public.message_questions set review_status='approved',reviewed_by=${reviewerId},updated_at=now() where id=${question.id}`;
+          await tx`insert into public.content_reviews (record_type,record_id,reviewer_id,decision,notes,reviewed_version) values ('message_question',${question.id},${reviewerId},'approve','',${question.version})`;
+          updated += 1;
+        }
+        return { ok: true, updated, status: "approved" };
+      }
+      if (input.action === "publish_all") {
+        const candidates =
+          await tx`select q.id,q.mode,q.prompt,q.choices,q.clues,q.canonical_answer,q.version,q.bible_reference as "bibleReference",q.bible_translation as "bibleTranslation",count(qs.id)::int as "sourceCount" from public.message_questions q left join public.question_sources qs on qs.question_id=q.id where q.review_status='approved' and q.rights_status='approved' group by q.id for update of q`;
+        let updated = 0;
+        for (const question of candidates) {
+          if (question.sourceCount < 1) continue;
+          const issue = messageQuestionIssue({
+            mode: question.mode,
+            prompt: question.prompt,
+            answer: question.canonical_answer,
+            choices: question.choices ?? [],
+            clues: question.clues ?? [],
+            bibleReference: question.bibleReference,
+            bibleTranslation: question.bibleTranslation,
+          });
+          if (issue) continue;
+          await tx`update public.message_questions set review_status='published',reviewed_by=${reviewerId},published_at=now(),updated_at=now() where id=${question.id}`;
+          await tx`insert into public.content_reviews (record_type,record_id,reviewer_id,decision,notes,reviewed_version) values ('message_question',${question.id},${reviewerId},'publish','',${question.version})`;
+          updated += 1;
+        }
+        return { ok: true, updated, status: "published" };
+      }
+      if (!("questionId" in input))
+        return { error: "Question ID is required.", httpStatus: 400 };
       const [question] =
         await tx`select id,mode,prompt,choices,clues,canonical_answer,review_status,rights_status,version,bible_reference as "bibleReference",bible_translation as "bibleTranslation" from public.message_questions where id=${input.questionId} for update`;
       if (!question) return { error: "Question not found.", httpStatus: 404 };

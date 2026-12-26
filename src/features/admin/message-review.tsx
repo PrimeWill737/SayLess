@@ -138,6 +138,24 @@ export function MessageReview() {
       setBusy(false);
     }
   }
+  async function reviewAll(action: "approve_all" | "publish_all") {
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch("/api/admin/message-content", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const data = await response.json();
+      if (!response.ok) setError(data.error ?? "Bulk review could not be saved.");
+      else await load();
+    } catch {
+      setError("Could not connect to the review service.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   if (loading)
     return <PageSkeleton variant="admin" label="Loading THE MESSAGE review…" />;
@@ -244,6 +262,32 @@ export function MessageReview() {
           {busy ? "Saving…" : "Save draft"}
         </button>
       </form>
+      <div className="admin-card-actions" style={{ marginTop: "1rem" }}>
+        <button
+          type="button"
+          className="button button-outline"
+          disabled={
+            busy ||
+            !questions.some((q) => ["draft", "needs_review"].includes(q.status))
+          }
+          onClick={() => void reviewAll("approve_all")}
+        >
+          Approve all drafts
+        </button>
+        <button
+          type="button"
+          className="button button-dark"
+          disabled={
+            busy ||
+            !questions.some(
+              (q) => q.status === "approved" && q.rightsStatus === "approved",
+            )
+          }
+          onClick={() => void reviewAll("publish_all")}
+        >
+          Publish all approved
+        </button>
+      </div>
       <div className="admin-card-list message-question-list">
         {questions.map((question) => (
           <article className="admin-card" key={question.id}>

@@ -134,6 +134,19 @@ export async function POST(request: Request) {
         { error: "Request origin rejected." },
         { status: 403 },
       );
+    const databaseError = error as {
+      code?: string;
+      name?: string;
+      message?: string;
+    };
+    console.error(
+      "Metadata import failed",
+      JSON.stringify({
+        name: databaseError.name ?? "UnknownError",
+        code: databaseError.code ?? "UNKNOWN",
+        message: databaseError.message ?? "",
+      }),
+    );
     return Response.json(
       { error: "Metadata import could not be completed." },
       { status: 503 },
