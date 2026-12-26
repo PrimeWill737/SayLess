@@ -351,6 +351,9 @@ export async function PATCH(request: Request, context: Context) {
             ? { cardId: nextContent.id }
             : { questionId: nextContent.id };
         await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
+        // Give every client time to receive and render the committed word before
+        // the shared turn clock starts again.
+        await tx`update public.turns set started_at=now()+interval '2 seconds', ends_at=now()+interval '2 seconds'+(${Number(settings?.turnSeconds) || 60} * interval '1 second') where id=${turn.id}`;
         await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
         return {
           ok: true,
@@ -433,7 +436,7 @@ export async function PATCH(request: Request, context: Context) {
           : { questionId: nextContent.id };
       const [round] =
         await tx`insert into public.rounds (game_id,round_number,mode,status,started_at,settings) values (${game.id},${nextRoundNumber},${nextMode},'active',now(),${JSON.stringify(roundSettings)}::jsonb) returning id`;
-      await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now(),now()+${seconds}*interval '1 second',${nextRoundNumber})`;
+        await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now()+interval '2 seconds',now()+(${seconds}+2)*interval '1 second',${nextRoundNumber})`;
       await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
       const eventName =
         effectiveAction === "correct" || answerCorrect
@@ -456,9 +459,13 @@ export async function PATCH(request: Request, context: Context) {
     if ("roomId" in result && result.roomId && result.eventName) {
       broadcastRoomEvent(result.roomId, result.eventName);
     }
-    return Response.json(result, {
+    const state = await fetchPlayState(code, guest.playerId);
+    return Response.json(
+      { ...result, ...(!state || state.notFound ? {} : { state: state.payload }) },
+      {
       headers: { "Cache-Control": "no-store" },
-    });
+      },
+    );
   } catch (error) {
     console.error("Game action failed", error);
     if (error instanceof z.ZodError)

@@ -24,6 +24,7 @@ type GameData = {
     endsAt: string;
     status: string;
     isDescriber: boolean;
+    wordReadyAt?: string | null;
   } | null;
   card: {
     id: string;
@@ -79,8 +80,10 @@ export function PlayRoom({
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
   const shownPromptId = useRef<string | null>(null);
+  const refreshSequence = useRef(0);
 
   const refresh = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     const response = await fetch(`/api/rooms/${roomCode}/play`, {
       cache: "no-store",
     });
@@ -89,6 +92,7 @@ export function PlayRoom({
       throw new Error("Game service returned an empty response. Please retry.");
     if (!response.ok)
       throw new Error(next.error ?? "Could not load game state.");
+    if (sequence !== refreshSequence.current) return;
     setClockOffset(next.serverNow - Date.now());
     setData(next);
     if (next.turn?.id !== turnIdRef.current) {
@@ -100,22 +104,22 @@ export function PlayRoom({
 
   useEffect(() => {
     let alive = true;
-    let stopped = false;
     let stream: EventSource | null = null;
     let timer: number | undefined;
+    let polling = false;
     const poll = async () => {
-      if (stopped) return;
+      if (polling) return;
+      polling = true;
       try {
         await refresh();
       } catch (cause) {
         if (alive) {
-          stopped = true;
-          stream?.close();
-          if (timer !== undefined) window.clearInterval(timer);
           setError(
             cause instanceof Error ? cause.message : "Connection interrupted.",
           );
         }
+      } finally {
+        polling = false;
       }
     };
     void poll();
@@ -123,11 +127,15 @@ export function PlayRoom({
     const onRoomEvent = () => void poll();
     const onFocus = () => void poll();
     stream.addEventListener("room", onRoomEvent);
+    stream.addEventListener("open", onFocus);
+    stream.addEventListener("error", onFocus);
     window.addEventListener("focus", onFocus);
     timer = window.setInterval(() => void poll(), 2500);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);
+      stream?.removeEventListener("open", onFocus);
+      stream?.removeEventListener("error", onFocus);
       window.removeEventListener("focus", onFocus);
       stream?.close();
       if (timer !== undefined) window.clearInterval(timer);
@@ -146,7 +154,7 @@ export function PlayRoom({
     shownPromptId.current = promptId;
   }, [promptId]);
   const countdownTarget = data?.turn
-    ? new Date(data.turn.startedAt).getTime()
+    ? new Date(data.turn.wordReadyAt ?? data.turn.startedAt).getTime()
     : (initialCountdownUntil ?? 0);
   const countdownLeft = countdownTarget
     ? Math.max(0, Math.ceil((countdownTarget - (clock + clockOffset)) / 1000))
@@ -192,55 +200,7 @@ export function PlayRoom({
       setPendingAction(action);
       setError("");
       const previousData = data;
-      const nextPrompt = data.preloaded[0];
-      const nextContentId = nextPrompt?.id;
-      if (nextPrompt) {
-        setData((current) =>
-          current
-            ? {
-                ...current,
-                card:
-                  data.game.mode === "classic"
-                    ? {
-                        id: nextPrompt.id,
-                        targetWord: nextPrompt.targetWord ?? "",
-                        forbiddenWords: nextPrompt.forbiddenWords ?? [],
-                        category: nextPrompt.category ?? "General",
-                      }
-                    : null,
-                question:
-                  data.game.mode !== "classic"
-                    ? {
-                        id: nextPrompt.id,
-                        mode: nextPrompt.mode ?? data.game.mode,
-                        prompt: nextPrompt.prompt ?? "",
-                        choices: nextPrompt.choices ?? null,
-                        clues: nextPrompt.clues,
-                      }
-                    : null,
-                preloaded: current.preloaded.slice(1),
-              }
-            : current,
-        );
-      }
-      if (data.game.mode === "classic" || data.game.mode === "message_taboo") {
-        const delta =
-          action === "correct" ? 1 : action === "forbidden" ? -1 : 0;
-        if (delta !== 0) {
-          setData((current) =>
-            current && current.turn
-              ? {
-                  ...current,
-                  scores: current.scores.map((team) =>
-                    team.id === current.turn?.teamId
-                      ? { ...team, score: team.score + delta }
-                      : team,
-                  ),
-                }
-              : current,
-          );
-        }
-      }
+      const nextContentId = data.preloaded[0]?.id;
       try {
         const response = await fetch(`/api/rooms/${roomCode}/play`, {
           method: "PATCH",
@@ -258,22 +218,15 @@ export function PlayRoom({
         }>(response);
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
-        if (result?.state) {
-          setClockOffset(result.state.serverNow - Date.now());
-          setData(result.state);
-          if (result.state.turn?.id !== turnIdRef.current) {
-            turnIdRef.current = result.state.turn?.id ?? null;
+        const state = result?.state;
+        if (state) {
+          setClockOffset(state.serverNow - Date.now());
+          setData(state);
+          if (state.turn?.id !== turnIdRef.current) {
+            turnIdRef.current = state.turn?.id ?? null;
             timeoutSent.current = false;
           }
-        } else {
-          void refresh().catch((cause) =>
-            setError(
-              cause instanceof Error
-                ? cause.message
-                : "Could not refresh game state.",
-            ),
-          );
-        }
+        } else await refresh();
         setAnswerInput("");
       } catch (cause) {
         setData(previousData);
