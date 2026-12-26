@@ -42,7 +42,7 @@ type GameData = {
     forbiddenWords?: string[] | null;
     answer?: string;
     explanation?: string;
-    hint?: { firstLetter: string; answerLength: number };
+    hint?: { firstLetter: string; answerLength: number; label?: string };
   } | null;
   answers?: {
     id: string;
@@ -61,6 +61,7 @@ type GameData = {
     prompt?: string;
     choices?: string[] | null;
     clues?: unknown;
+    answer?: string;
   }[];
   scores: { id: string; name: string; score: number }[];
   players: { id: string; name: string; teamId: string }[];
@@ -299,7 +300,7 @@ export function PlayRoom({
     (player) => player.id === data.playerId,
   );
   const canCallTaboo = Boolean(
-    data?.game.mode === "classic" &&
+    (data?.game.mode === "classic" || data?.game.mode === "message_taboo") &&
     data.turn &&
     !data.turn.isDescriber &&
     currentPlayer &&
@@ -319,11 +320,121 @@ export function PlayRoom({
           !(action === "forbidden" && canCallTaboo))
       )
         return;
+      const previousData = data;
+      const nextPreloaded = data.preloaded[0];
+      const nextContentId = nextPreloaded?.id;
+      const canInstantSwap =
+        secondsLeft > 0 &&
+        data.turn.isDescriber &&
+        Boolean(nextPreloaded) &&
+        (action === "correct" || action === "skip" || action === "forbidden");
+
+      if (canInstantSwap && nextPreloaded) {
+        const delta =
+          action === "correct"
+            ? 1
+            : action === "forbidden" &&
+                (data.game.mode === "classic" ||
+                  data.game.mode === "message_taboo")
+              ? -1
+              : 0;
+        const remaining = data.preloaded.slice(1);
+        const nextScores =
+          delta !== 0
+            ? data.scores.map((team) =>
+                team.id === data.turn?.teamId
+                  ? { ...team, score: team.score + delta }
+                  : team,
+              )
+            : data.scores;
+        setData({
+          ...data,
+          scores: nextScores,
+          preloaded: remaining,
+          card:
+            data.game.mode === "classic"
+              ? {
+                  id: nextPreloaded.id,
+                  targetWord: nextPreloaded.targetWord ?? "",
+                  forbiddenWords: nextPreloaded.forbiddenWords ?? [],
+                  category: nextPreloaded.category ?? "General",
+                }
+              : data.card,
+          question:
+            data.game.mode !== "classic"
+              ? {
+                  id: nextPreloaded.id,
+                  mode: nextPreloaded.mode ?? data.game.mode,
+                  prompt: nextPreloaded.prompt ?? "",
+                  choices: nextPreloaded.choices ?? null,
+                  clues: nextPreloaded.clues,
+                  ...(nextPreloaded.mode === "message_taboo" ||
+                  data.game.mode === "message_taboo"
+                    ? {
+                        forbiddenWords: nextPreloaded.choices ?? [],
+                        answer: nextPreloaded.answer ?? "",
+                      }
+                    : {}),
+                }
+              : data.question,
+        });
+        setError("");
+        lastPatchAtRef.current = Date.now();
+        void fetch(`/api/rooms/${roomCode}/play`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            answer,
+            nextContentId,
+            idempotencyKey: crypto.randomUUID(),
+          }),
+        })
+          .then(async (response) => {
+            const result = await readJsonSafe<{
+              error?: string;
+              sameTurn?: boolean;
+              serverNow?: number;
+              state?: GameData;
+            }>(response);
+            if (!response.ok)
+              throw new Error(result?.error ?? "Turn action failed.");
+            lastPatchAtRef.current = Date.now();
+            lastSyncAtRef.current = Date.now();
+            consecutiveErrorsRef.current = 0;
+            if (result?.serverNow) {
+              setClockOffset(result.serverNow - Date.now());
+            }
+            if (result?.state) {
+              hasPreloadedRef.current = result.state.preloaded.length > 0;
+              setData(result.state);
+            } else if (remaining.length <= 4) {
+              void refresh(true);
+            }
+          })
+          .catch((cause) => {
+            setData(previousData);
+            const msg =
+              cause instanceof Error ? cause.message : "Turn action failed.";
+            if (
+              msg.toLowerCase().includes("unavailable") ||
+              msg.toLowerCase().includes("fetch") ||
+              msg.toLowerCase().includes("empty response")
+            ) {
+              if (pausedAtRef.current === null) {
+                pausedAtRef.current = Date.now();
+                pausedTurnIdRef.current = turnIdRef.current;
+              }
+              setServicePaused(true);
+            }
+            setError(msg);
+          });
+        return;
+      }
+
       setBusy(true);
       setPendingAction(action);
       setError("");
-      const previousData = data;
-      const nextContentId = data.preloaded[0]?.id;
       try {
         const response = await fetch(`/api/rooms/${roomCode}/play`, {
           method: "PATCH",
@@ -338,6 +449,7 @@ export function PlayRoom({
         const result = await readJsonSafe<{
           error?: string;
           sameTurn?: boolean;
+          serverNow?: number;
           state?: GameData;
         }>(response);
         if (!response.ok)
@@ -578,7 +690,11 @@ export function PlayRoom({
           </div>
         ))}
       </div>
-      {messageGame && data.question ? (
+      {messageGame &&
+      data.question &&
+      (data.question.mode !== "message_taboo" ||
+        data.turn?.isDescriber ||
+        canCallTaboo) ? (
         <div
           className={`active-word-card message-question-card word-card-color-${cardColorIndex}`}
         >
@@ -630,13 +746,14 @@ export function PlayRoom({
               </button>
               {hintShown && (
                 <span role="status">
-                  Starts with “{data.question.hint.firstLetter}” · {data.question.hint.answerLength} characters
+                  {data.question.hint.label ??
+                    `Starts with “${data.question.hint.firstLetter}”`}
                 </span>
               )}
             </div>
           )}
           {data.question.mode === "message_taboo" &&
-          data.turn?.isDescriber &&
+          (data.turn?.isDescriber || canCallTaboo) &&
           data.question.answer ? (
             <>
               <div className="forbidden-words">
@@ -647,6 +764,12 @@ export function PlayRoom({
                   <span key={word}>{word}</span>
                 ))}
               </div>
+              {canCallTaboo && (
+                <p>
+                  Watch {data.turn?.activePlayerName ?? "the describer"} closely
+                  — tap TABOO if they say a forbidden word.
+                </p>
+              )}
             </>
           ) : null}
           <ReportControl
@@ -729,19 +852,6 @@ export function PlayRoom({
                 "Skip"
               )}
             </button>
-            <button
-              className="button button-outline"
-              disabled={busy}
-              onClick={() => void submit("forbidden")}
-            >
-              {pendingAction === "forbidden" ? (
-                <>
-                  <FancyLoader /> Forbidden word
-                </>
-              ) : (
-                "Forbidden word"
-              )}
-            </button>
           </div>
         )}
       {data.turn?.isDescriber &&
@@ -821,20 +931,6 @@ export function PlayRoom({
               </>
             ) : (
               "Skip"
-            )}
-          </button>
-          <button
-            className="button button-outline"
-            disabled={busy || !data.card}
-            onClick={() => void submit("forbidden")}
-          >
-            {pendingAction === "forbidden" ? (
-              <>
-                Loading next word
-                <FancyLoader />
-              </>
-            ) : (
-              "Forbidden word"
             )}
           </button>
         </div>

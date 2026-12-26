@@ -147,14 +147,15 @@ export function CreateRoomForm({
       <label>
         TOTAL TURNS
         <select name="totalTurns" defaultValue="0">
-          <option value="0">Auto (at least 5, scales with players)</option>
-          <option value="5">5 turns (Best of 5)</option>
-          <option value="6">6 turns</option>
-          <option value="8">8 turns</option>
-          <option value="10">10 turns</option>
-          <option value="12">12 turns</option>
-          <option value="16">16 turns</option>
-          <option value="20">20 turns</option>
+          <option value="0">Auto (even turns, scales with players)</option>
+          <option value="2">2 turns (1 each)</option>
+          <option value="4">4 turns (2 each)</option>
+          <option value="6">6 turns (3 each)</option>
+          <option value="8">8 turns (4 each)</option>
+          <option value="10">10 turns (5 each)</option>
+          <option value="12">12 turns (6 each)</option>
+          <option value="16">16 turns (8 each)</option>
+          <option value="20">20 turns (10 each)</option>
         </select>
       </label>
       <label>

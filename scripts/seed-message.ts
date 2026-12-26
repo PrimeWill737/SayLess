@@ -171,59 +171,59 @@ const BIBLICAL_SERMONS: Array<{
 
 function buildGuessSermonQuestions(): SeedQuestion[] {
   const out: SeedQuestion[] = [];
-  // First 100 from SERMON_CATALOG (by title)
+  // First 100 from SERMON_CATALOG: lead with teaching, biblical event & illustration inside the sermon
   for (let i = 0; i < SERMON_CATALOG.length; i++) {
     const s = SERMON_CATALOG[i];
     out.push({
       mode: "guess_sermon",
-      prompt: `Identify this recorded sermon from the public catalog (${s.id}).`,
+      prompt: `Name the sermon that teaches on ${s.theme}.`,
       answer: s.title,
       acceptedAnswers: [],
       choices: [],
       clues: [
-        `Preached on ${s.date}.`,
-        `Delivered in ${s.location}.`,
-        `Focuses on ${s.theme}.`,
-        `Cataloged under identifier ${s.id}.`,
+        `Centers on ${s.theme}.`,
+        `Preached in ${s.location}.`,
+        `Delivered in ${s.date.split(",")[1]?.trim() ?? s.date} (${s.date.split(" ")[0]}).`,
+        `Public catalog ID: ${s.id} (${s.date}).`,
       ],
-      explanation: `${s.title} was preached on ${s.date} in ${s.location} (${s.id}).`,
+      explanation: `${s.title} (${s.id}, ${s.date}, ${s.location}) focuses on ${s.theme}.`,
       difficulty: i % 3 === 0 ? "easy" : i % 3 === 1 ? "medium" : "hard",
       sourceLocator: `Public listing ${s.id}, ${s.date}, ${s.location}`,
     });
   }
-  // Next 75 from SERMON_CATALOG (identify the location or year/catalog series)
+  // Next 75 from SERMON_CATALOG: identify the sermon by its key biblical event / illustration
   for (let i = 0; i < 75; i++) {
     const s = SERMON_CATALOG[i];
     out.push({
       mode: "guess_sermon",
-      prompt: `In which city and state was the sermon "${s.title}" (${s.id}) delivered?`,
-      answer: s.location,
-      acceptedAnswers: [s.location.split(",")[0].trim()],
+      prompt: `Which sermon highlights "${s.theme}" as its central message?`,
+      answer: s.title,
+      acceptedAnswers: [],
       choices: [],
       clues: [
-        `This message was recorded on ${s.date}.`,
-        `Its theme centers on ${s.theme}.`,
-        `Its public catalog ID is ${s.id}.`,
-        `Starts with the letter "${s.location[0]}".`,
+        `Key subject: ${s.theme}.`,
+        `Delivered to a congregation in ${s.location}.`,
+        `Recorded on ${s.date}.`,
+        `Catalog reference ${s.id}.`,
       ],
-      explanation: `"${s.title}" (${s.id}) was delivered in ${s.location} on ${s.date}.`,
+      explanation: `"${s.title}" (${s.id}) was preached on ${s.date} in ${s.location}, focusing on ${s.theme}.`,
       difficulty: "medium",
-      sourceLocator: `Public listing ${s.id}, ${s.location}`,
+      sourceLocator: `Public listing ${s.id}, ${s.date}, ${s.location}`,
     });
   }
-  // Remaining 25 from BIBLICAL_SERMONS (total = 200)
+  // Remaining 25 from BIBLICAL_SERMONS (total = 200): lead with the biblical event & teaching
   for (const b of BIBLICAL_SERMONS) {
     out.push({
       mode: "guess_sermon",
-      prompt: `Name this famous biblical sermon or discourse recorded in ${b.ref}.`,
+      prompt: `Name this biblical sermon or discourse centered on ${b.theme}.`,
       answer: b.title,
       acceptedAnswers: [b.title.replace(/^The /, "")],
       choices: [],
       clues: [
+        `Best known for ${b.theme}.`,
         `Spoken by ${b.speaker}.`,
         `Delivered at ${b.location}.`,
         `Recorded in ${b.ref}.`,
-        `Best known for ${b.theme}.`,
       ],
       explanation: `${b.title} was delivered by ${b.speaker} at ${b.location} (${b.ref}).`,
       difficulty: "easy",

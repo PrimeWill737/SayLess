@@ -103,12 +103,14 @@ describe("room rules", () => {
     expect(isTurnExpired(new Date(1000), new Date(999))).toBe(false);
     expect(isTurnExpired(new Date(1000), new Date(1000))).toBe(true);
   });
-  it("defaults total turns to at least 5 and scales with player count or host override", () => {
-    expect(computeTotalTurns(2)).toBe(5);
-    expect(computeTotalTurns(4, 0)).toBe(5);
+  it("defaults total turns to an even number (>= 4) and scales evenly with players or host override", () => {
+    expect(computeTotalTurns(2)).toBe(4);
+    expect(computeTotalTurns(4, 0)).toBe(4);
+    expect(computeTotalTurns(5, 0)).toBe(6);
     expect(computeTotalTurns(8, 0)).toBe(8);
+    expect(computeTotalTurns(2, 2)).toBe(2);
     expect(computeTotalTurns(2, 12)).toBe(12);
-    expect(computeTotalTurns(2, 3)).toBe(5);
+    expect(computeTotalTurns(2, 5)).toBe(6);
   });
   it("wraps team turn player index across multiple rounds", () => {
     expect([1, 2, 3, 4, 5].map((r) => pickNextTurnPlayerIndex(r, 1))).toEqual([

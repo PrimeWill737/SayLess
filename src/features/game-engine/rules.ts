@@ -1,6 +1,6 @@
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 100;
-export const MIN_GAME_TURNS = 5;
+export const MIN_GAME_TURNS = 2;
 export const MAX_GAME_TURNS = 50;
 export const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -14,10 +14,13 @@ export function computeTotalTurns(
     configuredTurns >= MIN_GAME_TURNS &&
     configuredTurns <= MAX_GAME_TURNS
   ) {
-    return configuredTurns;
+    return configuredTurns % 2 === 0
+      ? configuredTurns
+      : Math.min(MAX_GAME_TURNS, configuredTurns + 1);
   }
   const safePlayers = Number.isInteger(playerCount) ? playerCount : 0;
-  return Math.min(MAX_GAME_TURNS, Math.max(MIN_GAME_TURNS, safePlayers));
+  const rounded = safePlayers % 2 === 0 ? safePlayers : safePlayers + 1;
+  return Math.min(MAX_GAME_TURNS, Math.max(4, rounded));
 }
 
 export function pickNextTurnPlayerIndex(

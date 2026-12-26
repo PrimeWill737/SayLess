@@ -27,9 +27,12 @@ const createRoomSchema = z.object({
   totalTurns: z
     .number()
     .int()
-    .refine((v) => v === 0 || (v >= 5 && v <= 50), {
-      message: "Total turns must be Auto (0) or between 5 and 50.",
-    })
+    .refine(
+      (v) => v === 0 || (v >= 2 && v <= 50 && v % 2 === 0),
+      {
+        message: "Total turns must be Auto (0) or an even number between 2 and 50.",
+      },
+    )
     .default(0),
 });
 
