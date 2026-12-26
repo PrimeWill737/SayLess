@@ -229,6 +229,7 @@ export default function HomePage() {
           <Link href="/privacy">Privacy</Link>
           <Link href="/terms">Terms</Link>
           <Link href="/rules">Rules</Link>
+          <a href="https://william-lac.vercel.app">Developer</a>
         </div>
       </footer>
     </main>
