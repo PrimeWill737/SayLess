@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ReportControl } from "@/features/rooms/report-control";
-import { PageSkeleton } from "@/components/loaders";
+import { FancyLoader, PageSkeleton } from "@/components/loaders";
 import { readJsonSafe } from "@/lib/http/read-json";
 
 type GameData = {
@@ -59,6 +59,9 @@ export function PlayRoom({
   const [error, setError] = useState("");
   const [clock, setClock] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<
+    "correct" | "skip" | "forbidden" | "answer" | null
+  >(null);
   const [answerInput, setAnswerInput] = useState("");
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
@@ -103,11 +106,14 @@ export function PlayRoom({
     void poll();
     stream = new EventSource(`/api/rooms/${roomCode}/events`);
     const onRoomEvent = () => void poll();
+    const onFocus = () => void poll();
     stream.addEventListener("room", onRoomEvent);
-    timer = window.setInterval(() => void poll(), 15000);
+    window.addEventListener("focus", onFocus);
+    timer = window.setInterval(() => void poll(), 2500);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);
+      window.removeEventListener("focus", onFocus);
       stream?.close();
       if (timer !== undefined) window.clearInterval(timer);
     };
@@ -118,10 +124,7 @@ export function PlayRoom({
     return () => window.clearInterval(timer);
   }, []);
   const countdownTarget = data?.turn
-    ? Math.max(
-        new Date(data.turn.startedAt).getTime(),
-        initialCountdownUntil ?? 0,
-      )
+    ? new Date(data.turn.startedAt).getTime()
     : (initialCountdownUntil ?? 0);
   const countdownLeft = countdownTarget
     ? Math.max(0, Math.ceil((countdownTarget - clock) / 1000))
@@ -161,6 +164,30 @@ export function PlayRoom({
       )
         return;
       setBusy(true);
+      setPendingAction(action);
+      setError("");
+      const previousData = data;
+      if (
+        data.game.mode === "classic" ||
+        data.game.mode === "message_taboo"
+      ) {
+        const delta =
+          action === "correct" ? 1 : action === "forbidden" ? -1 : 0;
+        if (delta !== 0) {
+          setData((current) =>
+            current && current.turn
+              ? {
+                  ...current,
+                  scores: current.scores.map((team) =>
+                    team.id === current.turn?.teamId
+                      ? { ...team, score: team.score + delta }
+                      : team,
+                  ),
+                }
+              : current,
+          );
+        }
+      }
       try {
         const response = await fetch(`/api/rooms/${roomCode}/play`, {
           method: "PATCH",
@@ -171,17 +198,30 @@ export function PlayRoom({
             idempotencyKey: crypto.randomUUID(),
           }),
         });
-        const result = await readJsonSafe<{ error?: string }>(response);
+        const result = await readJsonSafe<{
+          error?: string;
+          state?: GameData;
+        }>(response);
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
-        await refresh();
+        if (result?.state) {
+          setData(result.state);
+          if (result.state.turn?.id !== turnIdRef.current) {
+            turnIdRef.current = result.state.turn?.id ?? null;
+            timeoutSent.current = false;
+          }
+        } else {
+          await refresh();
+        }
         setAnswerInput("");
       } catch (cause) {
+        setData(previousData);
         setError(
           cause instanceof Error ? cause.message : "Turn action failed.",
         );
       } finally {
         setBusy(false);
+        setPendingAction(null);
       }
     },
     [busy, canCallTaboo, data, refresh, roomCode, secondsLeft],
@@ -505,21 +545,42 @@ export function PlayRoom({
             disabled={busy || !data.card}
             onClick={() => void submit("correct")}
           >
-            Correct +1
+            {pendingAction === "correct" ? (
+              <>
+                Saving
+                <FancyLoader />
+              </>
+            ) : (
+              "Correct +1"
+            )}
           </button>
           <button
             className="button button-outline"
             disabled={busy || !data.card}
             onClick={() => void submit("skip")}
           >
-            Skip
+            {pendingAction === "skip" ? (
+              <>
+                Skipping
+                <FancyLoader />
+              </>
+            ) : (
+              "Skip"
+            )}
           </button>
           <button
             className="button button-outline"
             disabled={busy || !data.card}
             onClick={() => void submit("forbidden")}
           >
-            Forbidden word
+            {pendingAction === "forbidden" ? (
+              <>
+                Recording
+                <FancyLoader />
+              </>
+            ) : (
+              "Forbidden word"
+            )}
           </button>
         </div>
       )}
@@ -530,7 +591,14 @@ export function PlayRoom({
             disabled={busy || secondsLeft === 0}
             onClick={() => void submit("forbidden")}
           >
-            TABOO
+            {pendingAction === "forbidden" ? (
+              <>
+                Calling TABOO
+                <FancyLoader />
+              </>
+            ) : (
+              "TABOO"
+            )}
           </button>
           <span>Tap if the active player says a forbidden word.</span>
         </div>

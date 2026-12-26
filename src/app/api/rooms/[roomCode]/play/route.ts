@@ -8,7 +8,7 @@ import {
   sermonCluePoints,
 } from "@/features/game-engine/rules";
 import { sql } from "@/lib/db";
-import { notifyRoom } from "@/lib/realtime/room-events";
+import { broadcastRoomEvent, notifyRoom } from "@/lib/realtime/room-events";
 import { MESSAGE_MODES } from "@/features/message/ingestion";
 export const runtime = "nodejs";
 type Context = { params: Promise<{ roomCode: string }> };
@@ -33,6 +33,124 @@ async function lookupCode(context: Context) {
   return /^[A-HJ-NP-Z2-9]{6}$/.test(code) ? code : null;
 }
 
+async function fetchPlayState(code: string, playerId: string) {
+  if (!sql) return null;
+  const [game] =
+    await sql`select g.id, g.mode, g.status, g.current_round as "currentRound", g.settings, r.id as "roomId", r.status as "roomStatus" from public.games g join public.rooms r on r.id = g.room_id join public.room_members m on m.room_id = r.id and m.player_id = ${playerId} and m.status = 'active' where r.code = ${code} order by g.created_at desc limit 1`;
+  if (!game) return { notFound: true as const };
+  const [turn] =
+    await sql`select t.id, t.team_id as "teamId", t.active_player_id as "activePlayerId", t.started_at as "startedAt", t.ends_at as "endsAt", t.status, rd.id as "roundId", rd.mode as "roundMode", rd.settings->>'cardId' as "cardId", rd.settings->>'questionId' as "questionId", p.display_name as "activePlayerName", tm.name as "teamName" from public.turns t join public.rounds rd on rd.id=t.round_id join public.profiles p on p.id=t.active_player_id join public.teams tm on tm.id=t.team_id where rd.game_id=${game.id} order by t.turn_order desc limit 1`;
+  const gameSettings =
+    typeof game.settings === "string"
+      ? JSON.parse(game.settings)
+      : game.settings;
+  const [scoreRows, players] = await Promise.all([
+    sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`,
+    sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`,
+  ]);
+  const caller = players.find((p) => p.id === playerId);
+  const isOpposingTeam = Boolean(
+    turn && caller?.teamId && caller.teamId !== turn.teamId,
+  );
+  let card = null;
+  let question: Record<string, unknown> | null = null;
+  if (
+    turn?.roundMode === "classic" &&
+    (turn.activePlayerId === playerId || isOpposingTeam)
+  ) {
+    card = await sql.begin(async (tx) => {
+      const [round] =
+        await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;
+      if (!round) return null;
+      let cardId = round.cardId as string | null;
+      let [row] = cardId
+        ? await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`
+        : [undefined];
+      if (!row) {
+        const [replacement] =
+          await tx`select id from public.taboo_cards where status='published' order by random() limit 1`;
+        if (!replacement) return null;
+        cardId = replacement.id as string;
+        await tx`update public.rounds
+        set settings = jsonb_set(
+          case when jsonb_typeof(settings) = 'object' then settings else '{}'::jsonb end,
+          '{cardId}', to_jsonb(${cardId}::text), true
+        )
+        where id = ${round.id}`;
+        [row] =
+          await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`;
+      }
+      return row ?? null;
+    });
+  }
+  if (turn?.questionId) {
+    const [row] =
+      await sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`;
+    if (row)
+      question = {
+        id: row.id,
+        mode: row.mode,
+        prompt: row.prompt,
+        choices: row.choices,
+        clues:
+          row.mode === "guess_sermon" && Array.isArray(row.clues)
+            ? row.clues.slice(
+                0,
+                Math.min(
+                  row.clues.length,
+                  Math.floor(
+                    Math.max(
+                      0,
+                      (Date.now() - new Date(turn.startedAt).getTime()) / 1000,
+                    ) / 15,
+                  ) + 1,
+                ),
+              )
+            : row.clues,
+        ...(row.mode === "message_taboo" && turn.activePlayerId === playerId
+          ? { forbiddenWords: row.choices }
+          : {}),
+        ...(row.mode === "message_taboo" && turn.activePlayerId === playerId
+          ? { answer: row.answer }
+          : {}),
+        ...(game.status === "results"
+          ? { answer: row.answer, explanation: row.explanation }
+          : {}),
+      };
+  }
+  return {
+    notFound: false as const,
+    payload: {
+      game: {
+        id: game.id,
+        mode: turn?.roundMode ?? game.mode,
+        playlistMode: game.mode,
+        status: game.status,
+        currentRound: game.currentRound,
+        maxRounds: gameSettings?.maxRounds ?? 0,
+      },
+      turn: turn
+        ? {
+            id: turn.id,
+            teamId: turn.teamId,
+            teamName: turn.teamName,
+            activePlayerId: turn.activePlayerId,
+            activePlayerName: turn.activePlayerName,
+            startedAt: turn.startedAt,
+            endsAt: turn.endsAt,
+            status: turn.status,
+            isDescriber: turn.activePlayerId === playerId,
+          }
+        : null,
+      card,
+      question,
+      scores: scoreRows,
+      players,
+      playerId,
+    },
+  };
+}
+
 export async function GET(_request: Request, context: Context) {
   try {
     if (!sql)
@@ -49,127 +167,15 @@ export async function GET(_request: Request, context: Context) {
     const code = await lookupCode(context);
     if (!code)
       return Response.json({ error: "Room not found." }, { status: 404 });
-    const [game] =
-      await sql`select g.id, g.mode, g.status, g.current_round as "currentRound", g.settings, r.id as "roomId", r.status as "roomStatus" from public.games g join public.rooms r on r.id = g.room_id join public.room_members m on m.room_id = r.id and m.player_id = ${guest.playerId} and m.status = 'active' where r.code = ${code} order by g.created_at desc limit 1`;
-    if (!game)
+    const data = await fetchPlayState(code, guest.playerId);
+    if (!data || data.notFound)
       return Response.json(
         { error: "No game is running in this room." },
         { status: 404 },
       );
-    const [turn] =
-      await sql`select t.id, t.team_id as "teamId", t.active_player_id as "activePlayerId", t.started_at as "startedAt", t.ends_at as "endsAt", t.status, rd.id as "roundId", rd.mode as "roundMode", rd.settings->>'cardId' as "cardId", rd.settings->>'questionId' as "questionId", p.display_name as "activePlayerName", tm.name as "teamName" from public.turns t join public.rounds rd on rd.id=t.round_id join public.profiles p on p.id=t.active_player_id join public.teams tm on tm.id=t.team_id where rd.game_id=${game.id} order by t.turn_order desc limit 1`;
-    const gameSettings =
-      typeof game.settings === "string"
-        ? JSON.parse(game.settings)
-        : game.settings;
-    const [scoreRows, players] = await Promise.all([
-      sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`,
-      sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`,
-    ]);
-    const caller = players.find((p) => p.id === guest.playerId);
-    const isOpposingTeam = Boolean(
-      turn && caller?.teamId && caller.teamId !== turn.teamId,
-    );
-    let card = null;
-    let question: Record<string, unknown> | null = null;
-    if (
-      turn?.roundMode === "classic" &&
-      (turn.activePlayerId === guest.playerId || isOpposingTeam)
-    ) {
-      card = await sql.begin(async (tx) => {
-        const [round] =
-          await tx`select id, settings->>'cardId' as "cardId" from public.rounds where id=${turn.roundId} for update`;
-        if (!round) return null;
-        let cardId = round.cardId as string | null;
-        let [row] = cardId
-          ? await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`
-          : [undefined];
-        if (!row) {
-          const [replacement] =
-            await tx`select id from public.taboo_cards where status='published' order by random() limit 1`;
-          if (!replacement) return null;
-          cardId = replacement.id as string;
-          await tx`update public.rounds
-          set settings = jsonb_set(
-            case when jsonb_typeof(settings) = 'object' then settings else '{}'::jsonb end,
-            '{cardId}', to_jsonb(${cardId}::text), true
-          )
-          where id = ${round.id}`;
-          [row] =
-            await tx`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${cardId}`;
-        }
-        return row ?? null;
-      });
-    }
-    if (turn?.questionId) {
-      const [row] =
-        await sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`;
-      if (row)
-        question = {
-          id: row.id,
-          mode: row.mode,
-          prompt: row.prompt,
-          choices: row.choices,
-          clues:
-            row.mode === "guess_sermon" && Array.isArray(row.clues)
-              ? row.clues.slice(
-                  0,
-                  Math.min(
-                    row.clues.length,
-                    Math.floor(
-                      Math.max(
-                        0,
-                        (Date.now() - new Date(turn.startedAt).getTime()) /
-                          1000,
-                      ) / 15,
-                    ) + 1,
-                  ),
-                )
-              : row.clues,
-          ...(row.mode === "message_taboo" &&
-          turn.activePlayerId === guest.playerId
-            ? { forbiddenWords: row.choices }
-            : {}),
-          ...(row.mode === "message_taboo" &&
-          turn.activePlayerId === guest.playerId
-            ? { answer: row.answer }
-            : {}),
-          ...(game.status === "results"
-            ? { answer: row.answer, explanation: row.explanation }
-            : {}),
-        };
-    }
-    return Response.json(
-      {
-        game: {
-          id: game.id,
-          mode: turn?.roundMode ?? game.mode,
-          playlistMode: game.mode,
-          status: game.status,
-          currentRound: game.currentRound,
-          maxRounds: gameSettings?.maxRounds ?? 0,
-        },
-        turn: turn
-          ? {
-              id: turn.id,
-              teamId: turn.teamId,
-              teamName: turn.teamName,
-              activePlayerId: turn.activePlayerId,
-              activePlayerName: turn.activePlayerName,
-              startedAt: turn.startedAt,
-              endsAt: turn.endsAt,
-              status: turn.status,
-              isDescriber: turn.activePlayerId === guest.playerId,
-            }
-          : null,
-        card,
-        question,
-        scores: scoreRows,
-        players,
-        playerId: guest.playerId,
-      },
-      { headers: { "Cache-Control": "no-store" } },
-    );
+    return Response.json(data.payload, {
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     console.error("Game GET failed", error);
     return Response.json(
@@ -296,7 +302,12 @@ export async function PATCH(request: Request, context: Context) {
         await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},-1,'forbidden',${event.id})`;
         if (opponentTabooCall) {
           await notifyRoom(tx, game.room_id, "TABOO_CALLED");
-          return { ok: true, penalized: true };
+          return {
+            ok: true,
+            penalized: true,
+            roomId: game.room_id as string,
+            eventName: "TABOO_CALLED",
+          };
         }
       }
       await tx`update public.turns set status='ended' where id=${turn.id}`;
@@ -323,7 +334,12 @@ export async function PATCH(request: Request, context: Context) {
         await tx`update public.games set status='results',ended_at=now(),winner_team_id=${winner?.team_id ?? null} where id=${game.id}`;
         await tx`update public.rooms set status='results' where id=${game.room_id}`;
         await notifyRoom(tx, game.room_id, "GAME_ENDED");
-        return { ok: true, finished: true };
+        return {
+          ok: true,
+          finished: true,
+          roomId: game.room_id as string,
+          eventName: "GAME_ENDED",
+        };
       }
       const opposingPlayers = await tx<{ id: string; teamId: string }[]>`
         select p.player_id as id, p.team_id as "teamId"
@@ -353,7 +369,12 @@ export async function PATCH(request: Request, context: Context) {
         await tx`update public.games set status='results',ended_at=now() where id=${game.id}`;
         await tx`update public.rooms set status='results' where id=${game.room_id}`;
         await notifyRoom(tx, game.room_id, "GAME_ENDED");
-        return { ok: true, finished: true };
+        return {
+          ok: true,
+          finished: true,
+          roomId: game.room_id as string,
+          eventName: "GAME_ENDED",
+        };
       }
       const seconds = Math.max(
         30,
@@ -367,21 +388,35 @@ export async function PATCH(request: Request, context: Context) {
         await tx`insert into public.rounds (game_id,round_number,mode,status,started_at,settings) values (${game.id},${nextRoundNumber},${nextMode},'active',now(),${JSON.stringify(roundSettings)}::jsonb) returning id`;
       await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now(),now()+${seconds}*interval '1 second',${nextRoundNumber})`;
       await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
-      await notifyRoom(
-        tx,
-        game.room_id,
+      const eventName =
         effectiveAction === "correct" || answerCorrect
           ? "ANSWER_ACCEPTED"
-          : "TURN_ADVANCED",
-      );
-      return { ok: true, finished: false, timedOut };
+          : "TURN_ADVANCED";
+      await notifyRoom(tx, game.room_id, eventName);
+      return {
+        ok: true,
+        finished: false,
+        timedOut,
+        roomId: game.room_id as string,
+        eventName,
+      };
     });
     if ("error" in result)
       return Response.json(
         { error: result.error },
         { status: result.httpStatus },
       );
-    return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+    if ("roomId" in result && result.roomId && result.eventName) {
+      broadcastRoomEvent(result.roomId, result.eventName);
+    }
+    const fresh = await fetchPlayState(code, guest.playerId);
+    return Response.json(
+      {
+        ...result,
+        ...(fresh && !fresh.notFound ? { state: fresh.payload } : {}),
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch (error) {
     if (error instanceof z.ZodError)
       return Response.json({ error: "Invalid game action." }, { status: 400 });

@@ -34,6 +34,7 @@ type Room = {
       }
     | string;
   isHost: boolean;
+  activeTurnStartedAt?: string | null;
   players: Player[];
 };
 
@@ -91,7 +92,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     stream = new EventSource(`/api/rooms/${roomCode}/events`);
     const onRoomEvent = () => void load();
     stream.addEventListener("room", onRoomEvent);
-    timer = window.setInterval(() => void load(), 15000);
+    timer = window.setInterval(() => void load(), 2000);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);
@@ -193,11 +194,14 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
   const effectiveTurns = computeTotalTurns(active.length, configuredTurns);
   const turnSeconds = Number(parsedSettings.turnSeconds ?? 60);
   if (room.status === "playing" || room.status === "results") {
+    const startAt = room.activeTurnStartedAt
+      ? new Date(room.activeTurnStartedAt).getTime()
+      : null;
     return (
       <PlayRoom
         roomCode={roomCode}
         isHost={room.isHost}
-        initialCountdownUntil={countdownUntil}
+        initialCountdownUntil={startAt ?? countdownUntil}
       />
     );
   }

@@ -11,7 +11,7 @@ import {
   getOrCreateGuest,
   setGuestCookie,
 } from "@/features/rooms/session";
-import { notifyRoom } from "@/lib/realtime/room-events";
+import { broadcastRoomEvent, notifyRoom } from "@/lib/realtime/room-events";
 import { MESSAGE_MODES } from "@/features/message/ingestion";
 
 export const runtime = "nodejs";
@@ -63,6 +63,15 @@ export async function GET(_request: Request, context: Context) {
     const [room] = await sql`
       select r.id, r.code, r.game_section as "gameSection", r.status, r.join_policy as "joinPolicy", r.visibility,
         r.max_players as "maxPlayers", r.settings, r.host_player_id as "hostPlayerId", r.host_player_id = ${guest?.playerId ?? null}::uuid as "isHost",
+        (
+          select t.started_at
+          from public.games g
+          join public.rounds rd on rd.game_id = g.id
+          join public.turns t on t.round_id = rd.id
+          where g.room_id = r.id and g.status = 'playing'
+          order by g.created_at desc, t.turn_order desc
+          limit 1
+        ) as "activeTurnStartedAt",
         coalesce(json_agg(json_build_object('id', p.id, 'name', p.display_name, 'avatar', p.avatar_key,
           'role', m.role, 'ready', m.ready, 'status', m.status, 'teamId', m.team_id,
           'teamName', t.name, 'teamColor', t.colour_key) order by m.joined_at)
@@ -448,7 +457,7 @@ export async function PATCH(request: Request, context: Context) {
         await tx`insert into public.turns (round_id, team_id, active_player_id, started_at, ends_at, turn_order) values (${round.id}, ${firstTeamPlayer.team_id}, ${firstTeamPlayer.player_id}, now() + interval '5 seconds', now() + ${turnSeconds + 5} * interval '1 second', 1)`;
         await tx`update public.rooms set status = 'playing' where id = ${room.id}`;
         await notifyRoom(tx, room.id, "GAME_STARTED");
-        return { ok: true, gameId: game.id };
+        return { ok: true, gameId: game.id, roomId: room.id as string, eventName: "GAME_STARTED" };
       }
       if (room.status !== "lobby")
         return { error: "This room is no longer in the lobby.", status: 409 };
@@ -489,6 +498,9 @@ export async function PATCH(request: Request, context: Context) {
         { error: outcome.error },
         { status: outcome.status },
       );
+    if ("roomId" in outcome && outcome.roomId && outcome.eventName) {
+      broadcastRoomEvent(outcome.roomId, outcome.eventName);
+    }
     return Response.json(outcome, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     if (error instanceof z.ZodError)

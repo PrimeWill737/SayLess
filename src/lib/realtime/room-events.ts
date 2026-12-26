@@ -52,6 +52,12 @@ export function subscribeToRoom(roomId: string, listener: Listener) {
   };
 }
 
+export function broadcastRoomEvent(roomId: string, type: string) {
+  for (const listener of hub.listeners.get(roomId) ?? []) {
+    listener({ roomId, type });
+  }
+}
+
 export async function notifyRoom(
   tx: postgres.TransactionSql | postgres.Sql,
   roomId: string,
