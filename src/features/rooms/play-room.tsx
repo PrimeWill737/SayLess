@@ -140,17 +140,24 @@ export function PlayRoom({
       lastSyncAtRef.current = Date.now();
       consecutiveErrorsRef.current = 0;
       hasDataRef.current = true;
+      const isNewTurn = next.turn?.id !== turnIdRef.current;
+      if (isNewTurn) {
+        turnIdRef.current = next.turn?.id ?? null;
+        timeoutSent.current = false;
+        if (next.preloaded.length === 0) {
+          hasPreloadedRef.current = false;
+        }
+      }
       if (next.preloaded.length > 0) hasPreloadedRef.current = true;
       setClockOffset(next.serverNow - Date.now());
       setData((prev) =>
-        prev && next.preloaded.length === 0 && prev.preloaded.length > 0
+        !isNewTurn &&
+        prev &&
+        next.preloaded.length === 0 &&
+        prev.preloaded.length > 0
           ? { ...next, preloaded: prev.preloaded }
           : next,
       );
-      if (next.turn?.id !== turnIdRef.current) {
-        turnIdRef.current = next.turn?.id ?? null;
-        timeoutSent.current = false;
-      }
       if (pausedAtRef.current !== null) {
         const pausedMs = Date.now() - pausedAtRef.current;
         const pausedTurnId = pausedTurnIdRef.current;
@@ -197,7 +204,7 @@ export function PlayRoom({
     let polling = false;
     const poll = async (force = false) => {
       if (polling || inFlightPatchesRef.current > 0) return;
-      if (!force && Date.now() - lastPatchAtRef.current < 2000) return;
+      if (!force && Date.now() - lastPatchAtRef.current < 3500) return;
       polling = true;
       try {
         await refresh(!hasPreloadedRef.current);
@@ -271,6 +278,22 @@ export function PlayRoom({
   }, [refresh, roomCode]);
 
   useEffect(() => {
+    if (
+      data?.turn?.isDescriber &&
+      data.preloaded.length === 0 &&
+      !hasPreloadedRef.current &&
+      inFlightPatchesRef.current === 0
+    ) {
+      void refresh(true);
+    }
+  }, [
+    data?.turn?.id,
+    data?.turn?.isDescriber,
+    data?.preloaded.length,
+    refresh,
+  ]);
+
+  useEffect(() => {
     if (servicePaused || busy) return;
     const timer = window.setInterval(() => setClock(Date.now()), 250);
     return () => window.clearInterval(timer);
@@ -329,7 +352,11 @@ export function PlayRoom({
       )
         return;
       const previousData = data;
-      const nextPreloaded = data.preloaded[0];
+      const currentPromptId = data.card?.id ?? data.question?.id;
+      const filteredPreloaded = data.preloaded.filter(
+        (item) => item.id !== currentPromptId,
+      );
+      const nextPreloaded = filteredPreloaded[0];
       const nextContentId = nextPreloaded?.id;
       const canInstantSwap =
         secondsLeft > 0 &&
@@ -349,7 +376,7 @@ export function PlayRoom({
                   data.game.mode === "message_taboo")
               ? -1
               : 0;
-        const remaining = data.preloaded.slice(1);
+        const remaining = filteredPreloaded.slice(1);
         const nextScores =
           optimisticDelta !== 0
             ? data.scores.map((team) =>

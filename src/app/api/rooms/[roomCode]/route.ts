@@ -480,21 +480,36 @@ export async function PATCH(request: Request, context: Context) {
       if (input.action === "start") {
         if (room.status !== "lobby")
           return { error: "Unlock the room before starting.", status: 409 };
-        const [players] =
-          await tx`select count(*)::int as count from public.room_members where room_id = ${room.id} and status = 'active'`;
-        if (players.count < 2)
+        const activeMembers = await tx<{
+          playerId: string;
+          role: string;
+          ready: boolean;
+          teamId: string | null;
+          sortOrder: number | null;
+        }[]>`
+          select m.player_id as "playerId", m.role, m.ready, m.team_id as "teamId", t.sort_order as "sortOrder"
+          from public.room_members m
+          left join public.teams t on t.id = m.team_id
+          where m.room_id = ${room.id} and m.status = 'active'
+          order by t.sort_order nulls last, m.joined_at
+        `;
+        if (activeMembers.length < 2)
           return {
             error: "At least two players must join before the game can start.",
             status: 409,
           };
-        const [unready] = await tx`
-          select count(*)::int as count
-          from public.room_members
-          where room_id = ${room.id} and status = 'active' and role <> 'host' and ready = false
-        `;
-        if (unready.count > 0)
+        if (activeMembers.some((m) => m.role !== "host" && !m.ready))
           return {
             error: "Everyone in the room must be ready before starting.",
+            status: 409,
+          };
+        const firstTeamPlayer = activeMembers.find((m) => m.sortOrder === 0);
+        const otherTeamPlayer = activeMembers.find(
+          (m) => m.teamId && m.teamId !== firstTeamPlayer?.teamId,
+        );
+        if (!firstTeamPlayer?.teamId || !otherTeamPlayer)
+          return {
+            error: "The first turn could not be prepared.",
             status: 409,
           };
         const settings =
@@ -507,15 +522,34 @@ export async function PATCH(request: Request, context: Context) {
           room.game_section === "MESSAGE" && messageMode === "sermon_battles";
         const initialMessageMode = sermonBattles ? battleModes[0] : messageMode;
         let initialQuestionId: string | null = null;
+        let initialCardId: string | null = null;
         if (room.game_section === "TABOO") {
-          const [content] =
-            await tx`select count(*)::int as count from public.taboo_cards where status = 'published'`;
-          if (!content.count)
+          const [unusedCard] = await tx`
+            select id from public.taboo_cards
+            where status = 'published'
+              and id not in (
+                select (rd.settings->>'cardId')::uuid
+                from public.rounds rd
+                join public.games g on g.id = rd.game_id
+                where g.room_id = ${room.id} and nullif(rd.settings->>'cardId','') is not null
+                union
+                select (e.payload->>'cardId')::uuid
+                from public.game_events e
+                join public.games g on g.id = e.game_id
+                where g.room_id = ${room.id} and nullif(e.payload->>'cardId','') is not null
+              )
+            order by random() limit 1
+          `;
+          const [card] = unusedCard
+            ? [unusedCard]
+            : await tx`select id from public.taboo_cards where status = 'published' order by random() limit 1`;
+          if (!card)
             return {
               error:
                 "No reviewed TABOO cards are published yet. Ask an editor to review and publish cards at /admin/cards.",
               status: 409,
             };
+          initialCardId = card.id as string;
         } else {
           if (sermonBattles) {
             const availableModes = await tx`
@@ -555,57 +589,14 @@ export async function PATCH(request: Request, context: Context) {
               error: `No reviewed ${messageMode.replaceAll("_", " ")} questions are published yet. Add and review questions before starting.`,
               status: 409,
             };
-          initialQuestionId = content.id;
+          initialQuestionId = content.id as string;
         }
-        const [teams] =
-          await tx`select id from public.teams where room_id = ${room.id} order by sort_order`;
-        const [secondTeam] =
-          await tx`select id from public.teams where room_id=${room.id} order by sort_order offset 1 limit 1`;
-        const [activePlayer] =
-          await tx`select player_id from public.room_members where room_id=${room.id} and team_id=${teams.id} and status='active' order by joined_at limit 1`;
-        const [otherTeamPlayer] = secondTeam
-          ? await tx`select player_id from public.room_members where room_id=${room.id} and team_id=${secondTeam.id} and status='active' order by joined_at limit 1`
-          : [undefined];
-        const [unusedCard] =
-          room.game_section === "TABOO"
-            ? await tx`
-                select id from public.taboo_cards
-                where status = 'published'
-                  and id not in (
-                    select (rd.settings->>'cardId')::uuid
-                    from public.rounds rd
-                    join public.games g on g.id = rd.game_id
-                    where g.room_id = ${room.id} and nullif(rd.settings->>'cardId','') is not null
-                    union
-                    select (e.payload->>'cardId')::uuid
-                    from public.game_events e
-                    join public.games g on g.id = e.game_id
-                    where g.room_id = ${room.id} and nullif(e.payload->>'cardId','') is not null
-                  )
-                order by random() limit 1
-              `
-            : [undefined];
-        const [card] =
-          room.game_section === "TABOO"
-            ? unusedCard
-              ? [unusedCard]
-              : await tx`select id from public.taboo_cards where status = 'published' order by random() limit 1`
-            : [undefined];
-        if (
-          !activePlayer ||
-          !otherTeamPlayer ||
-          (room.game_section === "TABOO" && !card)
-        )
-          return {
-            error: "The first turn could not be prepared.",
-            status: 409,
-          };
         const turnSeconds = Math.max(
           30,
           Math.min(180, Number(settings?.turnSeconds) || 60),
         );
         const totalTurns = computeTotalTurns(
-          players.count,
+          activeMembers.length,
           Number(settings?.totalTurns ?? 0),
         );
         const maxRounds = sermonBattles
@@ -613,16 +604,19 @@ export async function PATCH(request: Request, context: Context) {
           : totalTurns;
         const [game] =
           await tx`insert into public.games (room_id, mode, status, current_round, settings, started_at) values (${room.id}, ${room.game_section === "TABOO" ? "classic" : messageMode}, 'playing', 1, ${JSON.stringify({ ...settings, maxRounds })}::jsonb, now()) returning id`;
-        const firstTeamPlayer = {
-          player_id: activePlayer.player_id,
-          team_id: teams.id,
-        };
         const [round] =
-          await tx`insert into public.rounds (game_id, round_number, mode, status, started_at, settings) values (${game.id}, 1, ${room.game_section === "TABOO" ? "classic" : initialMessageMode}, 'active', now(), ${JSON.stringify(room.game_section === "TABOO" ? { cardId: card?.id } : { questionId: initialQuestionId })}::jsonb) returning id`;
-        await tx`insert into public.turns (round_id, team_id, active_player_id, started_at, ends_at, turn_order) values (${round.id}, ${firstTeamPlayer.team_id}, ${firstTeamPlayer.player_id}, now() + interval '5 seconds', now() + ${turnSeconds + 5} * interval '1 second', 1)`;
+          await tx`insert into public.rounds (game_id, round_number, mode, status, started_at, settings) values (${game.id}, 1, ${room.game_section === "TABOO" ? "classic" : initialMessageMode}, 'active', now(), ${JSON.stringify(room.game_section === "TABOO" ? { cardId: initialCardId } : { questionId: initialQuestionId })}::jsonb) returning id`;
+        const [createdTurn] =
+          await tx`insert into public.turns (round_id, team_id, active_player_id, started_at, ends_at, turn_order) values (${round.id}, ${firstTeamPlayer.teamId}, ${firstTeamPlayer.playerId}, now() + interval '4 seconds', now() + ${turnSeconds + 4} * interval '1 second', 1) returning started_at as "startedAt"`;
         await tx`update public.rooms set status = 'playing' where id = ${room.id}`;
         await notifyRoom(tx, room.id, "GAME_STARTED");
-        return { ok: true, gameId: game.id, roomId: room.id as string, eventName: "GAME_STARTED" };
+        return {
+          ok: true,
+          gameId: game.id,
+          activeTurnStartedAt: createdTurn.startedAt as string,
+          roomId: room.id as string,
+          eventName: "GAME_STARTED",
+        };
       }
       if (room.status !== "lobby")
         return { error: "This room is no longer in the lobby.", status: 409 };

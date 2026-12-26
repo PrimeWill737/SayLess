@@ -168,12 +168,41 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
   }, [countdownUntil]);
 
   async function action(body: Record<string, unknown>) {
+    if (body.action === "ready" && room && playerId) {
+      const nextReady = Boolean(body.ready);
+      const previousRoom = room;
+      setError("");
+      setRoom({
+        ...room,
+        players: room.players.map((p) =>
+          p.id === playerId ? { ...p, ready: nextReady } : p,
+        ),
+      });
+      void fetch(`/api/rooms/${roomCode}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+        .then(async (response) => {
+          const data = await readJsonSafe<{ error?: string }>(response);
+          if (!response.ok)
+            throw new Error(data?.error ?? "That action did not work.");
+        })
+        .catch((cause) => {
+          setRoom(previousRoom);
+          setError(
+            cause instanceof Error ? cause.message : "Room connection lost.",
+          );
+        });
+      return;
+    }
+
     setWorking(true);
     setPendingAction(typeof body.action === "string" ? body.action : null);
     setError("");
     const isStart = body.action === "start";
     if (isStart) {
-      const target = Date.now() + 5000;
+      const target = Date.now() + 4000;
       setCountdownNow(Date.now());
       setCountdownUntil(target);
     }
@@ -187,11 +216,22 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
         error?: string;
         left?: boolean;
         ended?: boolean;
+        activeTurnStartedAt?: string;
       }>(response);
       if (!response.ok)
         throw new Error(data?.error ?? "That action did not work.");
       if (data?.left || data?.ended) {
         router.replace("/");
+        return;
+      }
+      if (isStart && room) {
+        setRoom({
+          ...room,
+          status: "playing",
+          activeTurnStartedAt:
+            data?.activeTurnStartedAt ??
+            new Date(Date.now() + 4000).toISOString(),
+        });
         return;
       }
       await refresh();
@@ -426,16 +466,7 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
             disabled={working || room.status !== "lobby"}
             onClick={() => void action({ action: "ready", ready: !me?.ready })}
           >
-            {pendingAction === "ready" ? (
-              <>
-                Updating
-                <FancyLoader />
-              </>
-            ) : me?.ready ? (
-              "Not ready"
-            ) : (
-              "I’m ready"
-            )}
+            {me?.ready ? "Not ready" : "I’m ready"}
           </button>
         )}
         {room.isHost && room.status === "lobby" && (
