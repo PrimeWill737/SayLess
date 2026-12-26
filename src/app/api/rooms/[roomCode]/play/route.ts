@@ -94,7 +94,7 @@ async function fetchPlayState(
         `
       : Promise.resolve([]);
 
-  const [scoreRows, players, directCard, classicPreloaded, questionRow, questionPreloaded] =
+  const [scoreRows, players, directCard, classicPreloaded, fetchedQuestionRow, questionPreloaded] =
     await Promise.all([
       fetchScoresPromise,
       fetchPlayersPromise,
@@ -103,6 +103,39 @@ async function fetchPlayState(
       fetchQuestionPromise,
       fetchQuestionPreloadedPromise,
     ]);
+
+  // Recover rounds whose assigned question is missing or no longer available.
+  // The row lock ensures simultaneous clients all converge on one replacement.
+  const questionRow =
+    fetchedQuestionRow ||
+    (turn?.roundMode && turn.roundMode !== "classic" && game.status === "playing"
+      ? await sql.begin(async (tx) => {
+          const [round] = await tx`
+            select id, settings->>'questionId' as "questionId"
+            from public.rounds where id=${turn.roundId} for update
+          `;
+          if (!round) return null;
+          let [replacement] = round.questionId
+            ? await tx`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer
+              from public.message_questions where id=${round.questionId}`
+            : [undefined];
+          if (!replacement) {
+            [replacement] = await tx`
+              select id,mode,prompt,choices,clues,explanation,canonical_answer as answer
+              from public.message_questions
+              where mode=${turn.roundMode} and active=true and review_status='published'
+              order by random() limit 1
+            `;
+            if (!replacement) return null;
+            await tx`update public.rounds
+              set settings=jsonb_set(
+                case when jsonb_typeof(settings)='object' then settings else '{}'::jsonb end,
+                '{questionId}', to_jsonb(${replacement.id}::text), true
+              ) where id=${round.id}`;
+          }
+          return replacement;
+        })
+      : null);
 
   const caller = players.find((p) => p.id === playerId);
   const isOpposingTeam = Boolean(
