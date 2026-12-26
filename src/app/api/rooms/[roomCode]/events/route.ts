@@ -1,7 +1,7 @@
 import { normalizeRoomCode } from "@/features/game-engine/rules";
 import { getCurrentGuest } from "@/features/rooms/session";
 import { subscribeToRoom } from "@/lib/realtime/room-events";
-import { sql } from "@/lib/db";
+import { sql, withDbRetry } from "@/lib/db";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ roomCode: string }> };
@@ -23,8 +23,10 @@ export async function GET(request: Request, context: Context) {
     const code = normalizeRoomCode(raw);
     if (!/^[A-HJ-NP-Z2-9]{6}$/.test(code))
       return Response.json({ error: "Room not found." }, { status: 404 });
-    const [room] =
-      await sql`select r.id from public.rooms r join public.room_members m on m.room_id=r.id and m.player_id=${guest.playerId} and m.status='active' where r.code=${code} and r.expires_at>now()`;
+    const [room] = await withDbRetry(
+      () =>
+        sql!`select r.id from public.rooms r join public.room_members m on m.room_id=r.id and m.player_id=${guest.playerId} and m.status='active' where r.code=${code} and r.expires_at>now()`,
+    );
     if (!room)
       return Response.json(
         { error: "Active room membership required." },

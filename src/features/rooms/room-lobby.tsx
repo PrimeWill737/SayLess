@@ -128,12 +128,10 @@ export function RoomLobby({ roomCode }: { roomCode: string }) {
     stream.addEventListener("room", onRoomEvent);
     window.addEventListener("focus", onFocus);
     timer = window.setInterval(() => {
-      const sseHealthy = stream?.readyState === EventSource.OPEN;
-      const staleMs = sseHealthy ? 8000 : 2500;
-      if (Date.now() - lastSyncAt >= staleMs) {
+      if (Date.now() - lastSyncAt >= 2000) {
         void load();
       }
-    }, 2500);
+    }, 2000);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);

@@ -1,6 +1,6 @@
 import { randomInt } from "node:crypto";
 import { z } from "zod";
-import { sql } from "@/lib/db";
+import { sql, withDbRetry } from "@/lib/db";
 import {
   assertSameOrigin,
   getOrCreateGuest,
@@ -89,7 +89,9 @@ export async function POST(request: Request) {
     assertSameOrigin(request);
     if (!sql) throw new Error("DATABASE_UNAVAILABLE");
     const input = createRoomSchema.parse(await request.json());
-    const guest = await getOrCreateGuest(input.displayName, input.avatarKey);
+    const guest = await withDbRetry(() =>
+      getOrCreateGuest(input.displayName, input.avatarKey),
+    );
 
     const settingsJson = JSON.stringify({
       turnSeconds: input.turnSeconds,

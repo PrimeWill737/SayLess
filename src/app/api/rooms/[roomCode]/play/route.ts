@@ -7,15 +7,16 @@ import {
   pickNextTurnPlayerIndex,
   sermonCluePoints,
 } from "@/features/game-engine/rules";
-import { sql } from "@/lib/db";
+import { sql, withDbRetry } from "@/lib/db";
 import { broadcastRoomEvent, notifyRoom } from "@/lib/realtime/room-events";
 import { MESSAGE_MODES } from "@/features/message/ingestion";
 export const runtime = "nodejs";
 type Context = { params: Promise<{ roomCode: string }> };
 const actionSchema = z
   .object({
-    action: z.enum(["correct", "skip", "forbidden", "answer"]),
+    action: z.enum(["correct", "skip", "forbidden", "answer", "resume_pause"]),
     answer: z.string().trim().max(180).optional(),
+    pauseMs: z.number().int().min(500).max(120_000).optional(),
     idempotencyKey: z.string().uuid(),
     nextContentId: z.string().uuid().optional(),
   })
@@ -41,68 +42,157 @@ async function fetchPlayState(
 ) {
   if (!sql) return null;
   const includePreloaded = options.includePreloaded ?? true;
-  const [game] =
-    await sql`select g.id, g.mode, g.status, g.current_round as "currentRound", g.settings, r.id as "roomId", r.status as "roomStatus" from public.games g join public.rooms r on r.id = g.room_id join public.room_members m on m.room_id = r.id and m.player_id = ${playerId} and m.status = 'active' where r.code = ${code} order by g.created_at desc limit 1`;
-  if (!game) return { notFound: true as const };
-  const [turn] =
-    await sql`select t.id, t.team_id as "teamId", t.active_player_id as "activePlayerId", t.started_at as "startedAt", t.ends_at as "endsAt", t.status, rd.id as "roundId", rd.mode as "roundMode", rd.settings->>'cardId' as "cardId", rd.settings->>'questionId' as "questionId", p.display_name as "activePlayerName", tm.name as "teamName" from public.turns t join public.rounds rd on rd.id=t.round_id join public.profiles p on p.id=t.active_player_id join public.teams tm on tm.id=t.team_id where rd.game_id=${game.id} order by t.turn_order desc limit 1`;
+  const [snapshot] = await sql`
+    with game_row as (
+      select g.id, g.mode, g.status, g.current_round as "currentRound", g.settings,
+             r.id as "roomId", r.status as "roomStatus"
+      from public.games g
+      join public.rooms r on r.id = g.room_id
+      join public.room_members m on m.room_id = r.id and m.player_id = ${playerId} and m.status = 'active'
+      where r.code = ${code}
+      order by g.created_at desc
+      limit 1
+    ),
+    turn_row as (
+      select t.id, t.team_id as "teamId", t.active_player_id as "activePlayerId",
+             t.started_at as "startedAt", t.ends_at as "endsAt", t.status,
+             rd.id as "roundId", rd.mode as "roundMode",
+             rd.settings->>'cardId' as "cardId",
+             rd.settings->>'questionId' as "questionId",
+             p.display_name as "activePlayerName",
+             tm.name as "teamName"
+      from game_row g
+      join public.rounds rd on rd.game_id = g.id
+      join public.turns t on t.round_id = rd.id
+      join public.profiles p on p.id = t.active_player_id
+      join public.teams tm on tm.id = t.team_id
+      order by t.turn_order desc
+      limit 1
+    )
+    select
+      (select row_to_json(g) from game_row g) as game,
+      (select row_to_json(t) from turn_row t) as turn,
+      coalesce((
+        select json_agg(row_to_json(s) order by s."sortOrder")
+        from (
+          select tm.id, tm.name, tm.sort_order as "sortOrder",
+                 coalesce(sum(sl.points_delta), 0)::int as score
+          from game_row g
+          join public.teams tm on tm.room_id = g."roomId"
+          left join public.score_ledger sl on sl.team_id = tm.id and sl.game_id = g.id
+          group by tm.id, tm.name, tm.sort_order
+        ) s
+      ), '[]'::json) as scores,
+      coalesce((
+        select json_agg(row_to_json(pl) order by pl."joinedAt")
+        from (
+          select p.id, p.display_name as name, m.team_id as "teamId", m.joined_at as "joinedAt"
+          from game_row g
+          join public.room_members m on m.room_id = g."roomId" and m.status = 'active'
+          join public.profiles p on p.id = m.player_id
+        ) pl
+      ), '[]'::json) as players,
+      (
+        select json_build_object(
+          'id', c.id,
+          'targetWord', c.target_word,
+          'forbiddenWords', c.forbidden_words,
+          'category', coalesce(cat.name, 'General')
+        )
+        from turn_row t
+        join public.taboo_cards c on c.id = t."cardId"::uuid
+        left join public.taboo_categories cat on cat.id = c.category_id
+        where t."roundMode" = 'classic' and t."cardId" is not null
+        limit 1
+      ) as "directCard",
+      (
+        select json_build_object(
+          'id', mq.id,
+          'mode', mq.mode,
+          'prompt', mq.prompt,
+          'choices', mq.choices,
+          'clues', mq.clues,
+          'explanation', mq.explanation,
+          'answer', mq.canonical_answer
+        )
+        from turn_row t
+        join public.message_questions mq on mq.id = t."questionId"::uuid
+        where t."questionId" is not null
+        limit 1
+      ) as "fetchedQuestionRow"
+    from game_row
+  `;
+  if (!snapshot?.game) return { notFound: true as const };
+
+  const game = snapshot.game as {
+    id: string;
+    mode: string;
+    status: string;
+    currentRound: number;
+    settings: unknown;
+    roomId: string;
+    roomStatus: string;
+  };
+  const turn = snapshot.turn as {
+    id: string;
+    teamId: string;
+    activePlayerId: string;
+    startedAt: string;
+    endsAt: string;
+    status: string;
+    roundId: string;
+    roundMode: string;
+    cardId: string | null;
+    questionId: string | null;
+    activePlayerName: string;
+    teamName: string;
+  } | null;
+  const scoreRows = (snapshot.scores as { id: string; name: string; score: number }[]).map(
+    ({ id, name, score }) => ({ id, name, score }),
+  );
+  const players = (snapshot.players as { id: string; name: string; teamId: string }[]).map(
+    ({ id, name, teamId }) => ({ id, name, teamId }),
+  );
+  const directCard = (snapshot.directCard as Record<string, unknown> | null) ?? null;
+  const fetchedQuestionRow =
+    (snapshot.fetchedQuestionRow as {
+      id: string;
+      mode: string;
+      prompt: string;
+      choices: string[] | null;
+      clues: unknown;
+      explanation: string | null;
+      answer: string;
+    } | null) ?? null;
   const gameSettings =
     typeof game.settings === "string"
       ? JSON.parse(game.settings)
       : game.settings;
 
   const isDescriber = Boolean(turn && turn.activePlayerId === playerId);
-  const fetchScoresPromise = sql`select tm.id, tm.name, coalesce(sum(sl.points_delta),0)::int as score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.roomId} group by tm.id order by tm.sort_order`;
-  const fetchPlayersPromise = sql`select p.id,p.display_name as name,m.team_id as "teamId" from public.room_members m join public.profiles p on p.id=m.player_id where m.room_id=${game.roomId} and m.status='active' order by m.joined_at`;
-
-  const fetchClassicCardPromise =
-    turn?.roundMode === "classic" && turn.cardId
-      ? sql`select c.id,c.target_word as "targetWord",c.forbidden_words as "forbiddenWords",coalesce(cat.name,'General') as category from public.taboo_cards c left join public.taboo_categories cat on cat.id=c.category_id where c.id=${turn.cardId}`.then(
-          (rows) => rows[0] ?? null,
-        )
-      : Promise.resolve(null);
-
-  const fetchClassicPreloadedPromise =
-    includePreloaded && turn?.roundMode === "classic" && isDescriber
-      ? sql`
-          select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
-                 coalesce(cat.name, 'General') as category
-          from public.taboo_cards c
-          left join public.taboo_categories cat on cat.id = c.category_id
-          where c.status = 'published'
-            and (${turn.cardId ?? null}::uuid is null or c.id <> ${turn.cardId ?? null}::uuid)
-          order by random() limit 10
-        `
-      : Promise.resolve([]);
-
-  const fetchQuestionPromise = turn?.questionId
-    ? sql`select id,mode,prompt,choices,clues,explanation,canonical_answer as answer from public.message_questions where id=${turn.questionId}`.then(
-        (rows) => rows[0] ?? null,
-      )
-    : Promise.resolve(null);
-
-  const fetchQuestionPreloadedPromise =
-    includePreloaded && turn?.questionId && isDescriber
-      ? sql`
-          select id, mode, prompt,
-                 case when mode = 'message_taboo' and ${!isDescriber} then null else choices end as choices,
-                 clues
-          from public.message_questions
-          where mode = ${turn.roundMode} and active = true and review_status = 'published'
-            and (${turn.questionId ?? null}::uuid is null or id <> ${turn.questionId ?? null}::uuid)
-          order by random() limit 10
-        `
-      : Promise.resolve([]);
-
-  const [scoreRows, players, directCard, classicPreloaded, fetchedQuestionRow, questionPreloaded] =
-    await Promise.all([
-      fetchScoresPromise,
-      fetchPlayersPromise,
-      fetchClassicCardPromise,
-      fetchClassicPreloadedPromise,
-      fetchQuestionPromise,
-      fetchQuestionPreloadedPromise,
-    ]);
+  let classicPreloaded: Record<string, unknown>[] = [];
+  let questionPreloaded: Record<string, unknown>[] = [];
+  if (includePreloaded && isDescriber) {
+    if (turn?.roundMode === "classic") {
+      classicPreloaded = await sql`
+        select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
+               coalesce(cat.name, 'General') as category
+        from public.taboo_cards c
+        left join public.taboo_categories cat on cat.id = c.category_id
+        where c.status = 'published'
+          and (${turn.cardId ?? null}::uuid is null or c.id <> ${turn.cardId ?? null}::uuid)
+        order by random() limit 10
+      `;
+    } else if (turn?.questionId) {
+      questionPreloaded = await sql`
+        select id, mode, prompt, choices, clues
+        from public.message_questions
+        where mode = ${turn.roundMode} and active = true and review_status = 'published'
+          and (${turn.questionId ?? null}::uuid is null or id <> ${turn.questionId ?? null}::uuid)
+        order by random() limit 10
+      `;
+    }
+  }
 
   // Recover rounds whose assigned question is missing or no longer available.
   // The row lock ensures simultaneous clients all converge on one replacement.
@@ -297,9 +387,11 @@ export async function GET(request: Request, context: Context) {
       return Response.json({ error: "Room not found." }, { status: 404 });
     const url = new URL(request.url);
     const includePreloaded = url.searchParams.get("preloaded") !== "0";
-    const data = await fetchPlayState(code, guest.playerId, {
-      includePreloaded,
-    });
+    const data = await withDbRetry(() =>
+      fetchPlayState(code, guest.playerId, {
+        includePreloaded,
+      }),
+    );
     if (!data || data.notFound)
       return Response.json(
         { error: "No game is running in this room." },
@@ -335,7 +427,8 @@ export async function PATCH(request: Request, context: Context) {
     if (!code)
       return Response.json({ error: "Room not found." }, { status: 404 });
     const input = actionSchema.parse(await request.json());
-    const result = await sql.begin(async (tx) => {
+    const result = await withDbRetry(() =>
+      sql!.begin(async (tx) => {
       const [game] =
         await tx`select g.id,g.room_id,g.mode,g.current_round,g.settings from public.games g join public.rooms r on r.id=g.room_id join public.room_members m on m.room_id=r.id and m.player_id=${guest.playerId} and m.status='active' where r.code=${code} and g.status='playing' order by g.created_at desc limit 1 for update of g`;
       if (!game)
@@ -346,6 +439,19 @@ export async function PATCH(request: Request, context: Context) {
       const [turn] =
         await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and t.status='active' order by t.turn_order desc limit 1 for update of t`;
       if (!turn) return { error: "There is no active turn.", httpStatus: 409 };
+      if (input.action === "resume_pause") {
+        const pauseMs = Math.min(120_000, Math.max(500, input.pauseMs ?? 1000));
+        await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},'resume_pause',${JSON.stringify({ pauseMs })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing`;
+        await tx`update public.turns set ends_at = ends_at + (${pauseMs} * interval '1 millisecond') where id=${turn.id}`;
+        await notifyRoom(tx, game.room_id, "TIMER_RESUMED");
+        return {
+          ok: true,
+          finished: false,
+          sameTurn: true,
+          roomId: game.room_id as string,
+          eventName: "TIMER_RESUMED",
+        };
+      }
       const timedOut = new Date(turn.ends_at).getTime() <= Date.now();
       const activeMode =
         game.mode === "sermon_battles" ? turn.round_mode : game.mode;
@@ -558,7 +664,7 @@ export async function PATCH(request: Request, context: Context) {
         roomId: game.room_id as string,
         eventName,
       };
-    });
+    }));
     if ("error" in result)
       return Response.json(
         { error: result.error },
@@ -571,7 +677,7 @@ export async function PATCH(request: Request, context: Context) {
       | Awaited<ReturnType<typeof fetchPlayState>>
       | undefined;
     try {
-      state = await fetchPlayState(code, guest.playerId);
+      state = await withDbRetry(() => fetchPlayState(code, guest.playerId));
     } catch (stateError) {
       // The action already committed. Do not report a failed action just
       // because the follow-up snapshot read needs the client's next poll.

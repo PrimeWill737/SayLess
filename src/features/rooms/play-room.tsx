@@ -87,6 +87,9 @@ export function PlayRoom({
   const [answerInput, setAnswerInput] = useState("");
   const [hintShown, setHintShown] = useState(false);
   const [cardColorIndex, setCardColorIndex] = useState(0);
+  const [servicePaused, setServicePaused] = useState(false);
+  const pausedAtRef = useRef<number | null>(null);
+  const pausedTurnIdRef = useRef<string | null>(null);
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
   const shownPromptId = useRef<string | null>(null);
@@ -128,6 +131,40 @@ export function PlayRoom({
         turnIdRef.current = next.turn?.id ?? null;
         timeoutSent.current = false;
       }
+      if (pausedAtRef.current !== null) {
+        const pausedMs = Date.now() - pausedAtRef.current;
+        const pausedTurnId = pausedTurnIdRef.current;
+        pausedAtRef.current = null;
+        pausedTurnIdRef.current = null;
+        setServicePaused(false);
+        if (
+          pausedMs >= 1000 &&
+          next.game.status === "playing" &&
+          next.turn?.id &&
+          next.turn.id === pausedTurnId
+        ) {
+          void fetch(`/api/rooms/${roomCode}/play`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "resume_pause",
+              pauseMs: Math.min(120_000, pausedMs),
+              idempotencyKey: crypto.randomUUID(),
+            }),
+          })
+            .then(async (res) => {
+              if (!res.ok) return;
+              const body = await readJsonSafe<{ state?: GameData }>(res);
+              if (body?.state) {
+                setClockOffset(body.state.serverNow - Date.now());
+                setData(body.state);
+              }
+            })
+            .catch(() => {});
+        }
+      } else {
+        setServicePaused(false);
+      }
       setError("");
     },
     [roomCode],
@@ -145,7 +182,26 @@ export function PlayRoom({
       try {
         await refresh(!hasPreloadedRef.current);
       } catch (cause) {
+        if (!hasDataRef.current) {
+          for (const delay of [450, 900]) {
+            await new Promise((resolve) => window.setTimeout(resolve, delay));
+            if (!alive) return;
+            try {
+              await refresh(true);
+              return;
+            } catch {
+              // Continue retry loop before surfacing initial load error.
+            }
+          }
+        }
         consecutiveErrorsRef.current += 1;
+        if (alive && hasDataRef.current) {
+          if (pausedAtRef.current === null) {
+            pausedAtRef.current = Date.now();
+            pausedTurnIdRef.current = turnIdRef.current;
+          }
+          setServicePaused(true);
+        }
         if (
           alive &&
           (!hasDataRef.current || consecutiveErrorsRef.current >= 3)
@@ -180,12 +236,10 @@ export function PlayRoom({
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
     timer = window.setInterval(() => {
-      const sseHealthy = stream?.readyState === EventSource.OPEN;
-      const staleMs = sseHealthy ? 9000 : 2500;
-      if (Date.now() - lastSyncAtRef.current >= staleMs) {
+      if (Date.now() - lastSyncAtRef.current >= 1800) {
         void poll();
       }
-    }, 2500);
+    }, 1800);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);
@@ -197,9 +251,10 @@ export function PlayRoom({
   }, [refresh, roomCode]);
 
   useEffect(() => {
+    if (servicePaused) return;
     const timer = window.setInterval(() => setClock(Date.now()), 250);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [servicePaused]);
   const promptId = data?.card?.id ?? data?.question?.id ?? null;
   useEffect(() => {
     if (!promptId || shownPromptId.current === promptId) return;
@@ -296,9 +351,20 @@ export function PlayRoom({
         setAnswerInput("");
       } catch (cause) {
         setData(previousData);
-        setError(
-          cause instanceof Error ? cause.message : "Turn action failed.",
-        );
+        const msg =
+          cause instanceof Error ? cause.message : "Turn action failed.";
+        if (
+          msg.toLowerCase().includes("unavailable") ||
+          msg.toLowerCase().includes("fetch") ||
+          msg.toLowerCase().includes("empty response")
+        ) {
+          if (pausedAtRef.current === null) {
+            pausedAtRef.current = Date.now();
+            pausedTurnIdRef.current = turnIdRef.current;
+          }
+          setServicePaused(true);
+        }
+        setError(msg);
       } finally {
         setBusy(false);
         setPendingAction(null);
@@ -309,6 +375,7 @@ export function PlayRoom({
 
   useEffect(() => {
     if (
+      !servicePaused &&
       countdownLeft === 0 &&
       secondsLeft === 0 &&
       data?.turn &&
@@ -319,7 +386,7 @@ export function PlayRoom({
       timeoutSent.current = true;
       void submit("skip");
     }
-  }, [busy, countdownLeft, data, secondsLeft, submit]);
+  }, [busy, countdownLeft, data, secondsLeft, servicePaused, submit]);
 
   if (!data)
     return error ? (
@@ -460,7 +527,7 @@ export function PlayRoom({
           aria-live="off"
         >
           {secondsLeft}
-          <small>SEC</small>
+          <small>{servicePaused ? "PAUSED" : "SEC"}</small>
         </div>
       </div>
       <div className="scoreboard">

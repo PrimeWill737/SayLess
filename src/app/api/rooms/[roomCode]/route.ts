@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sql } from "@/lib/db";
+import { sql, withDbRetry } from "@/lib/db";
 import {
   canJoinRoom,
   computeTotalTurns,
@@ -60,7 +60,8 @@ export async function GET(_request: Request, context: Context) {
     if (!code)
       return Response.json({ error: "Room not found." }, { status: 404 });
     const guest = await getCurrentGuest();
-    const [room] = await sql`
+    const [room] = await withDbRetry(
+      () => sql!`
       select r.id, r.code, r.game_section as "gameSection", r.status, r.join_policy as "joinPolicy", r.visibility,
         r.max_players as "maxPlayers", r.settings, r.host_player_id as "hostPlayerId", r.host_player_id = ${guest?.playerId ?? null}::uuid as "isHost",
         (
@@ -82,7 +83,8 @@ export async function GET(_request: Request, context: Context) {
       left join public.teams t on t.id = m.team_id
       where r.code = ${code} and r.expires_at > now()
       group by r.id
-    `;
+    `,
+    );
     if (!room)
       return Response.json(
         { error: "Room not found or expired." },
