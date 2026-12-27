@@ -175,12 +175,27 @@ input:focus-visible {
 .button:hover {
   transform: translateY(-2px);
 }
+.button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.button:focus-visible {
+  outline: 3px solid #8670e5;
+  outline-offset: 3px;
+}
+.button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  transform: none;
+}
 .button-dark {
   background: var(--ink);
   color: #fff;
 }
 .button-dark:hover {
   background: #39423c;
+}
+.button-dark:active:not(:disabled) {
+  background: #111713;
 }
 .arrow {
   font-size: 17px;
@@ -991,6 +1006,10 @@ input:focus-visible {
 }
 .button-outline:hover {
   background: #e8e8e0;
+}
+.button-outline:active:not(:disabled) {
+  background: #d6d8cf;
+  border-color: #858b81;
 }
 .room-panel {
   max-width: 780px;

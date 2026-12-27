@@ -69,6 +69,18 @@ type GameData = {
   serverNow: number;
 };
 
+function shuffleDeck<T>(items: T[]): T[] {
+  const shuffled = [...items];
+  for (let index = shuffled.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [shuffled[index], shuffled[swapIndex]] = [
+      shuffled[swapIndex],
+      shuffled[index],
+    ];
+  }
+  return shuffled;
+}
+
 export function PlayRoom({
   roomCode,
   isHost,
@@ -93,6 +105,8 @@ export function PlayRoom({
   >(null);
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
+  const turnDeckRef = useRef<GameData["preloaded"]>([]);
+  const currentCardIndexRef = useRef(0);
   const shownPromptId = useRef<string | null>(null);
   const refreshSequence = useRef(0);
   const inFlightPatchesRef = useRef(0);
@@ -143,14 +157,30 @@ export function PlayRoom({
       consecutiveErrorsRef.current = 0;
       hasDataRef.current = true;
       const isNewTurn = next.turn?.id !== turnIdRef.current;
+      let turnPreloaded = next.preloaded;
       if (isNewTurn) {
+        turnPreloaded = shuffleDeck(next.preloaded);
         turnIdRef.current = next.turn?.id ?? null;
         timeoutSent.current = false;
-        if (next.preloaded.length === 0) {
-          hasPreloadedRef.current = false;
-        }
+        turnDeckRef.current = [
+          ...(next.card ? [next.card] : next.question ? [next.question] : []),
+          ...turnPreloaded,
+        ];
+        currentCardIndexRef.current = 0;
+        hasPreloadedRef.current = turnPreloaded.length > 0;
       }
-      if (next.preloaded.length > 0) hasPreloadedRef.current = true;
+      if (turnPreloaded.length > 0) hasPreloadedRef.current = true;
+      if (
+        !isNewTurn &&
+        turnPreloaded.length > 0 &&
+        turnDeckRef.current.length <= 1
+      ) {
+        turnPreloaded = shuffleDeck(turnPreloaded);
+        turnDeckRef.current = [
+          ...(next.card ? [next.card] : next.question ? [next.question] : []),
+          ...turnPreloaded,
+        ];
+      }
       setClock(Date.now());
       setClockOffset(next.serverNow - Date.now());
       setData((prev) => {
@@ -160,9 +190,7 @@ export function PlayRoom({
         return {
           ...next,
           preloaded:
-            next.preloaded.length === 0 && prev.preloaded.length > 0
-              ? prev.preloaded
-              : next.preloaded,
+            prev.preloaded.length > 0 ? prev.preloaded : turnPreloaded,
         };
       });
       setServicePaused(false);
@@ -250,23 +278,6 @@ export function PlayRoom({
   }, [refresh, roomCode]);
 
   useEffect(() => {
-    if (
-      data?.turn?.isDescriber &&
-      data.preloaded.length <= 5 &&
-      !busy &&
-      inFlightPatchesRef.current === 0
-    ) {
-      void refresh(true);
-    }
-  }, [
-    data?.turn?.id,
-    data?.turn?.isDescriber,
-    data?.preloaded.length,
-    busy,
-    refresh,
-  ]);
-
-  useEffect(() => {
     const timer = window.setInterval(() => setClock(Date.now()), 250);
     return () => window.clearInterval(timer);
   }, []);
@@ -326,9 +337,7 @@ export function PlayRoom({
         return;
       const previousData = data;
       const currentPromptId = data.card?.id ?? data.question?.id;
-      const nextPreloaded = data.preloaded.find(
-        (item) => item.id !== currentPromptId,
-      );
+      const nextPreloaded = turnDeckRef.current[currentCardIndexRef.current + 1];
       actionInFlightRef.current = true;
       setBusy(true);
       inFlightPatchesRef.current += 1;
@@ -337,6 +346,44 @@ export function PlayRoom({
       refreshSequence.current += 1;
       setError("");
       let refreshAfterAction = false;
+      if (nextPreloaded) {
+        currentCardIndexRef.current += 1;
+        setData((current) => {
+          if (!current || current.turn?.id !== previousData.turn?.id)
+            return current;
+          const remaining = turnDeckRef.current.slice(
+            currentCardIndexRef.current + 1,
+          );
+          if ("targetWord" in nextPreloaded) {
+            return {
+              ...current,
+              card: {
+                id: nextPreloaded.id,
+                targetWord: nextPreloaded.targetWord ?? "",
+                forbiddenWords: nextPreloaded.forbiddenWords ?? [],
+                category: nextPreloaded.category ?? "General",
+              },
+              question: null,
+              preloaded: remaining,
+            };
+          }
+          return {
+            ...current,
+            card: null,
+            question: {
+              id: nextPreloaded.id,
+              mode: nextPreloaded.mode ?? current.game.mode,
+              prompt: nextPreloaded.prompt ?? "",
+              choices: nextPreloaded.choices ?? null,
+              clues: nextPreloaded.clues,
+              ...(typeof nextPreloaded.answer === "string"
+                ? { answer: nextPreloaded.answer }
+                : {}),
+            },
+            preloaded: remaining,
+          };
+        });
+      }
       try {
         const response = await fetch(`/api/rooms/${roomCode}/play`, {
           method: "PATCH",
@@ -361,6 +408,11 @@ export function PlayRoom({
         }>(response);
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
+        if (result?.stalePrompt || result?.staleTurn) {
+          if (nextPreloaded) currentCardIndexRef.current -= 1;
+          refreshAfterAction = true;
+          return;
+        }
         if (result?.teamId && typeof result.pointsDelta === "number") {
           const { teamId, pointsDelta } = result;
           setData((current) =>
@@ -376,9 +428,10 @@ export function PlayRoom({
               : current,
           );
         }
-        refreshAfterAction = true;
+        refreshAfterAction = !nextPreloaded;
         setAnswerInput("");
       } catch (cause) {
+        if (nextPreloaded) currentCardIndexRef.current -= 1;
         setData(previousData);
         const msg =
           cause instanceof Error ? cause.message : "Turn action failed.";
