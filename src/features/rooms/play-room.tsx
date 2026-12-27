@@ -376,8 +376,7 @@ export function PlayRoom({
       );
       const nextPreloaded = filteredPreloaded[0];
       const nextContentId = nextPreloaded?.id;
-      const optimisticAdvance =
-        (action === "skip" || action === "answer") && Boolean(nextPreloaded);
+      const optimisticAdvance = Boolean(nextPreloaded);
       setBusy(true);
       inFlightPatchesRef.current += 1;
       setPendingAction(action);

@@ -398,11 +398,7 @@ async function fetchPlayState(
             hint: {
               firstLetter: String(questionRow.answer).trim().charAt(0),
               answerLength: String(questionRow.answer).trim().length,
-              label:
-                questionRow.mode === "scripture_challenge" &&
-                questionRow.bibleReference
-                  ? String(questionRow.bibleReference)
-                  : `Starts with “${String(questionRow.answer).trim().charAt(0)}”`,
+              label: `Starts with “${String(questionRow.answer).trim().charAt(0)}” · ${String(questionRow.answer).trim().length} characters`,
             },
           }
         : {}),
