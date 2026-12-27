@@ -253,6 +253,7 @@ export function PlayRoom({
     if (
       data?.turn?.isDescriber &&
       data.preloaded.length <= 5 &&
+      !busy &&
       inFlightPatchesRef.current === 0
     ) {
       void refresh(true);
@@ -261,6 +262,7 @@ export function PlayRoom({
     data?.turn?.id,
     data?.turn?.isDescriber,
     data?.preloaded.length,
+    busy,
     refresh,
   ]);
 
@@ -337,6 +339,9 @@ export function PlayRoom({
       actionInFlightRef.current = true;
       setBusy(true);
       inFlightPatchesRef.current += 1;
+      // Invalidate snapshots started before this action so a slow GET cannot
+      // overwrite the prompt advanced optimistically below.
+      refreshSequence.current += 1;
       setError("");
       let refreshAfterAction = false;
       if (optimisticAdvance && nextPreloaded) {
@@ -388,10 +393,18 @@ export function PlayRoom({
         });
         const result = await readJsonSafe<{
           error?: string;
+          sameTurn?: boolean;
+          stalePrompt?: boolean;
+          staleTurn?: boolean;
         }>(response);
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
-        refreshAfterAction = true;
+        refreshAfterAction = Boolean(
+          result?.stalePrompt ||
+            result?.staleTurn ||
+            !result?.sameTurn ||
+            !optimisticAdvance,
+        );
         setAnswerInput("");
       } catch (cause) {
         setData(previousData);
