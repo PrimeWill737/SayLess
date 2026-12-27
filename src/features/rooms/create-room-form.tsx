@@ -37,7 +37,6 @@ export function CreateRoomForm({
             formData.get("gameSection") === "MESSAGE"
               ? formData.get("battleMode")
               : "off",
-          avatarKey: formData.get("avatarKey"),
           visibility: formData.get("visibility"),
           joinPolicy: formData.get("joinPolicy"),
           turnSeconds: Number(formData.get("turnSeconds")),
@@ -110,17 +109,6 @@ export function CreateRoomForm({
           </p>
         </>
       )}
-      <label>
-        AVATAR
-        <select name="avatarKey" defaultValue="sun">
-          <option value="sun">Sun</option>
-          <option value="moon">Moon</option>
-          <option value="leaf">Leaf</option>
-          <option value="star">Star</option>
-          <option value="wave">Wave</option>
-          <option value="bolt">Bolt</option>
-        </select>
-      </label>
       <div className="room-setup-row">
         <label>
           TURN LENGTH

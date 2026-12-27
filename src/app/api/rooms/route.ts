@@ -16,9 +16,6 @@ const createRoomSchema = z.object({
   messageMode: z.enum(MESSAGE_MODES).default("guess_sermon"),
   battleMode: z.enum(["off", "sermon_battles"]).default("off"),
   displayName: z.string().trim().min(1).max(24),
-  avatarKey: z
-    .enum(["sun", "moon", "leaf", "star", "wave", "bolt"])
-    .default("sun"),
   visibility: z.enum(["private", "public"]).default("private"),
   joinPolicy: z.enum(["open", "approval"]).default("open"),
   maxPlayers: z.number().int().min(2).max(100).default(100),
@@ -93,7 +90,7 @@ export async function POST(request: Request) {
     if (!sql) throw new Error("DATABASE_UNAVAILABLE");
     const input = createRoomSchema.parse(await request.json());
     const guest = await withDbRetry(() =>
-      getOrCreateGuest(input.displayName, input.avatarKey),
+      getOrCreateGuest(input.displayName),
     );
 
     const settingsJson = JSON.stringify({

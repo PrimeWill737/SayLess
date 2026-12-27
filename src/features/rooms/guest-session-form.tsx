@@ -19,7 +19,6 @@ export function GuestSessionForm() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           displayName: form.get("displayName"),
-          avatarKey: form.get("avatarKey"),
         }),
       });
       const data = await response.json();
@@ -49,15 +48,6 @@ export function GuestSessionForm() {
       <label>
         ADMIN PROFILE NICKNAME
         <input name="displayName" maxLength={24} required />
-      </label>
-      <label>
-        AVATAR
-        <select name="avatarKey">
-          <option value="sun">Sun</option>
-          <option value="moon">Moon</option>
-          <option value="leaf">Leaf</option>
-          <option value="star">Star</option>
-        </select>
       </label>
       {error && (
         <p className="form-error" role="alert">

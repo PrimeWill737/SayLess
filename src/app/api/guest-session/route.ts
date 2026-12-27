@@ -7,13 +7,12 @@ import {
 export const runtime = "nodejs";
 const schema = z.object({
   displayName: z.string().trim().min(1).max(24),
-  avatarKey: z.enum(["sun", "moon", "leaf", "star"]).default("sun"),
 });
 export async function POST(request: Request) {
   try {
     assertSameOrigin(request);
     const input = schema.parse(await request.json());
-    const guest = await getOrCreateGuest(input.displayName, input.avatarKey);
+    const guest = await getOrCreateGuest(input.displayName);
     await setGuestCookie(guest.token);
     return Response.json(
       { ok: true, playerId: guest.playerId },

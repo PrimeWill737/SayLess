@@ -1,11 +1,12 @@
 import "server-only";
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
 import { sql } from "@/lib/db";
 
 const COOKIE_NAME = "sayless_guest";
 const SESSION_DAYS = 30;
+const AVATAR_KEYS = ["sun", "moon", "leaf", "star", "wave", "bolt"] as const;
 
 export type GuestIdentity = {
   playerId: string;
@@ -17,7 +18,12 @@ function digest(token: string) {
   return createHash("sha256").update(token).digest("hex");
 }
 
-export async function getOrCreateGuest(displayName: string, avatarKey: string) {
+function automaticAvatarKey(playerId: string) {
+  const numericId = Number.parseInt(playerId.replaceAll("-", "").slice(-8), 16);
+  return AVATAR_KEYS[numericId % AVATAR_KEYS.length];
+}
+
+export async function getOrCreateGuest(displayName: string) {
   if (!sql) throw new Error("DATABASE_UNAVAILABLE");
   const store = await cookies();
   const currentToken = store.get(COOKIE_NAME)?.value;
@@ -30,11 +36,8 @@ export async function getOrCreateGuest(displayName: string, avatarKey: string) {
       limit 1
     `;
     if (existing) {
-      if (
-        displayName &&
-        (existing.displayName !== displayName ||
-          existing.avatarKey !== avatarKey)
-      ) {
+      const avatarKey = automaticAvatarKey(existing.playerId);
+      if (existing.displayName !== displayName || existing.avatarKey !== avatarKey) {
         await sql`update public.profiles set display_name = ${displayName}, avatar_key = ${avatarKey}, updated_at = now() where id = ${existing.playerId}`;
         return { ...existing, displayName, avatarKey, token: currentToken };
       }
@@ -44,10 +47,12 @@ export async function getOrCreateGuest(displayName: string, avatarKey: string) {
 
   const token = randomBytes(32).toString("base64url");
   const tokenHash = digest(token);
+  const playerId = randomUUID();
+  const avatarKey = automaticAvatarKey(playerId);
   const [created] = await sql<{ id: string }[]>`
     with profile as (
-      insert into public.profiles (display_name, avatar_key)
-      values (${displayName}, ${avatarKey})
+      insert into public.profiles (id, display_name, avatar_key)
+      values (${playerId}, ${displayName}, ${avatarKey})
       returning id
     ),
     sess as (

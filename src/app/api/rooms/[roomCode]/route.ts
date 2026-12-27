@@ -19,9 +19,6 @@ export const runtime = "nodejs";
 type Context = { params: Promise<{ roomCode: string }> };
 const joinSchema = z.object({
   displayName: z.string().trim().min(1).max(24),
-  avatarKey: z
-    .enum(["sun", "moon", "leaf", "star", "wave", "bolt"])
-    .default("sun"),
 });
 const updateSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("ready"), ready: z.boolean() }),
@@ -191,7 +188,7 @@ export async function POST(request: Request, context: Context) {
         { status: 400 },
       );
     const input = joinSchema.parse(await request.json());
-    const guest = await getOrCreateGuest(input.displayName, input.avatarKey);
+    const guest = await getOrCreateGuest(input.displayName);
 
     const outcome = await sql.begin(async (tx) => {
       const [room] =

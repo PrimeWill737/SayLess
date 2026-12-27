@@ -26,7 +26,6 @@ export function JoinRoomForm({ initialCode = "" }: { initialCode?: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           displayName: formData.get("displayName"),
-          avatarKey: formData.get("avatarKey"),
         }),
       });
       const data = await response.json();
@@ -72,17 +71,6 @@ export function JoinRoomForm({ initialCode = "" }: { initialCode?: string }) {
           maxLength={24}
           required
         />
-      </label>
-      <label>
-        AVATAR
-        <select name="avatarKey" defaultValue="sun">
-          <option value="sun">Sun</option>
-          <option value="moon">Moon</option>
-          <option value="leaf">Leaf</option>
-          <option value="star">Star</option>
-          <option value="wave">Wave</option>
-          <option value="bolt">Bolt</option>
-        </select>
       </label>
       {error && (
         <p role="alert" className="form-error">
