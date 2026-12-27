@@ -17,6 +17,7 @@ const actionSchema = z
     action: z.enum(["correct", "skip", "forbidden", "answer", "resume_pause"]),
     answer: z.string().trim().max(180).optional(),
     pauseMs: z.number().int().min(500).max(120_000).optional(),
+    turnId: z.string().uuid().optional(),
     idempotencyKey: z.string().uuid(),
     nextContentId: z.string().uuid().optional(),
   })
@@ -555,6 +556,9 @@ export async function PATCH(request: Request, context: Context) {
       const [turn] =
         await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and t.status='active' order by t.turn_order desc limit 1 for update of t`;
       if (!turn) return { error: "There is no active turn.", httpStatus: 409 };
+      if (input.turnId && input.turnId !== turn.id) {
+        return { ok: true, staleTurn: true };
+      }
       if (input.action === "resume_pause") {
         const pauseMs = Math.min(120_000, Math.max(500, input.pauseMs ?? 1000));
         await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},'resume_pause',${JSON.stringify({ pauseMs })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing`;

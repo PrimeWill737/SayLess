@@ -225,7 +225,7 @@ export function PlayRoom({
     let polling = false;
     const poll = async (force = false) => {
       if (polling || inFlightPatchesRef.current > 0) return;
-      if (!force && Date.now() - lastPatchAtRef.current < 3500) return;
+      if (!force && Date.now() - lastPatchAtRef.current < 1000) return;
       polling = true;
       try {
         await refresh(!hasPreloadedRef.current);
@@ -284,10 +284,10 @@ export function PlayRoom({
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
     timer = window.setInterval(() => {
-      if (Date.now() - lastSyncAtRef.current >= 1800) {
+      if (Date.now() - lastSyncAtRef.current >= 900) {
         void poll();
       }
-    }, 1800);
+    }, 900);
     return () => {
       alive = false;
       stream?.removeEventListener("room", onRoomEvent);
@@ -454,6 +454,7 @@ export function PlayRoom({
           body: JSON.stringify({
             action,
             answer,
+            turnId: previousData.turn?.id,
             nextContentId,
             idempotencyKey: crypto.randomUUID(),
           }),
@@ -539,6 +540,7 @@ export function PlayRoom({
           body: JSON.stringify({
             action,
             answer,
+            turnId: previousData.turn?.id,
             nextContentId,
             idempotencyKey: crypto.randomUUID(),
           }),

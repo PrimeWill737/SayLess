@@ -32,11 +32,10 @@ export function broadcastRoomEvent(roomId: string, type: string) {
 }
 
 export async function notifyRoom(
-  _tx: postgres.TransactionSql | postgres.Sql,
+  tx: postgres.TransactionSql | postgres.Sql,
   roomId: string,
   type: string,
 ) {
-  // Broadcast in-process without opening persistent LISTEN connections
-  // against Supabase's shared 15-connection Session Pooler.
+  void tx;
   broadcastRoomEvent(roomId, type);
 }
