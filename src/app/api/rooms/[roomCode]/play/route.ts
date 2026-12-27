@@ -862,12 +862,6 @@ export async function PATCH(request: Request, context: Context) {
     if ("roomId" in result && result.roomId && result.eventName) {
       broadcastRoomEvent(result.roomId, result.eventName);
     }
-    if ("sameTurn" in result && result.sameTurn && result.eventName !== "TIMER_RESUMED") {
-      return Response.json(
-        { ...result, serverNow: Date.now() },
-        { headers: { "Cache-Control": "no-store" } },
-      );
-    }
     let state:
       | Awaited<ReturnType<typeof fetchPlayState>>
       | undefined;

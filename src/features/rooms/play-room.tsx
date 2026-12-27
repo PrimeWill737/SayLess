@@ -100,8 +100,6 @@ export function PlayRoom({
   const turnIdRef = useRef<string | null>(null);
   const shownPromptId = useRef<string | null>(null);
   const refreshSequence = useRef(0);
-  const optimisticEpochRef = useRef(0);
-  const turnOptimisticRef = useRef<string | null>(null);
   const inFlightPatchesRef = useRef(0);
   const hasDataRef = useRef(false);
   const hasPreloadedRef = useRef(false);
@@ -112,7 +110,6 @@ export function PlayRoom({
   const refresh = useCallback(
     async (includePreloaded = !hasPreloadedRef.current) => {
       const sequence = ++refreshSequence.current;
-      const epoch = optimisticEpochRef.current;
       const url = includePreloaded
         ? `/api/rooms/${roomCode}/play`
         : `/api/rooms/${roomCode}/play?preloaded=0`;
@@ -134,7 +131,6 @@ export function PlayRoom({
         throw new Error(next.error ?? "Could not load game state.");
       if (
         sequence !== refreshSequence.current ||
-        epoch !== optimisticEpochRef.current ||
         inFlightPatchesRef.current > 0
       )
         return;
@@ -155,28 +151,12 @@ export function PlayRoom({
         if (!prev || isNewTurn || next.game.status === "results") {
           return next;
         }
-        const keepDescriberPrompt =
-          Boolean(next.turn?.isDescriber) &&
-          turnOptimisticRef.current === next.turn?.id;
-        const mergedQuestion =
-          keepDescriberPrompt && prev.question
-            ? next.question?.id === prev.question.id
-              ? next.question
-              : prev.question
-            : next.question;
-        const mergedCard =
-          keepDescriberPrompt && prev.card ? prev.card : next.card;
-        const mergedPreloaded =
-          next.preloaded.length === 0 && prev.preloaded.length > 0
-            ? prev.preloaded
-            : keepDescriberPrompt && prev.preloaded.length > 0
-              ? prev.preloaded
-              : next.preloaded;
         return {
           ...next,
-          card: mergedCard,
-          question: mergedQuestion,
-          preloaded: mergedPreloaded,
+          preloaded:
+            next.preloaded.length === 0 && prev.preloaded.length > 0
+              ? prev.preloaded
+              : next.preloaded,
         };
       });
       if (pausedAtRef.current !== null) {
@@ -379,158 +359,8 @@ export function PlayRoom({
       );
       const nextPreloaded = filteredPreloaded[0];
       const nextContentId = nextPreloaded?.id;
-      const canInstantSwap =
-        secondsLeft > 0 &&
-        data.turn.isDescriber &&
-        Boolean(nextPreloaded) &&
-        (action === "correct" ||
-          action === "skip" ||
-          action === "forbidden" ||
-          action === "answer");
-
-      if (canInstantSwap && nextPreloaded) {
-        const optimisticDelta =
-          action === "correct"
-            ? 1
-            : action === "forbidden" &&
-              (data.game.mode === "classic" ||
-                data.game.mode === "message_taboo")
-              ? -1
-              : 0;
-        const remaining = filteredPreloaded.slice(1);
-        const nextScores =
-          optimisticDelta !== 0
-            ? data.scores.map((team) =>
-              team.id === data.turn?.teamId
-                ? { ...team, score: team.score + optimisticDelta }
-                : team,
-            )
-            : data.scores;
-        optimisticEpochRef.current += 1;
-        turnOptimisticRef.current = data.turn.id;
-        refreshSequence.current += 1;
-        inFlightPatchesRef.current += 1;
-        setData({
-          ...data,
-          scores: nextScores,
-          preloaded: remaining,
-          card:
-            data.game.mode === "classic"
-              ? {
-                id: nextPreloaded.id,
-                targetWord: nextPreloaded.targetWord ?? "",
-                forbiddenWords: nextPreloaded.forbiddenWords ?? [],
-                category: nextPreloaded.category ?? "General",
-              }
-              : data.card,
-          question:
-            data.game.mode !== "classic"
-              ? {
-                id: nextPreloaded.id,
-                mode: nextPreloaded.mode ?? data.game.mode,
-                prompt: nextPreloaded.prompt ?? "",
-                choices: nextPreloaded.choices ?? null,
-                clues:
-                  (nextPreloaded.mode ?? data.game.mode) === "guess_sermon" &&
-                    Array.isArray(nextPreloaded.clues)
-                    ? nextPreloaded.clues.slice(0, 1)
-                    : nextPreloaded.clues,
-                ...(nextPreloaded.mode === "message_taboo" ||
-                  data.game.mode === "message_taboo"
-                  ? {
-                    forbiddenWords: nextPreloaded.choices ?? [],
-                    answer: nextPreloaded.answer ?? "",
-                  }
-                  : {}),
-              }
-              : data.question,
-        });
-        setAnswerInput("");
-        setError("");
-        lastPatchAtRef.current = Date.now();
-        void fetch(`/api/rooms/${roomCode}/play`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action,
-            answer,
-            turnId: previousData.turn?.id,
-            nextContentId,
-            idempotencyKey: crypto.randomUUID(),
-          }),
-        })
-          .then(async (response) => {
-            const result = await readJsonSafe<{
-              error?: string;
-              sameTurn?: boolean;
-              pointsDelta?: number;
-              teamId?: string;
-              serverNow?: number;
-              state?: GameData;
-            }>(response);
-            if (!response.ok)
-              throw new Error(result?.error ?? "Turn action failed.");
-            lastPatchAtRef.current = Date.now();
-            lastSyncAtRef.current = Date.now();
-            consecutiveErrorsRef.current = 0;
-            if (result?.serverNow) {
-              setClockOffset(result.serverNow - Date.now());
-            }
-            if (
-              action === "answer" &&
-              result?.pointsDelta &&
-              result.pointsDelta !== 0 &&
-              result.teamId
-            ) {
-              setData((current) =>
-                current
-                  ? {
-                    ...current,
-                    scores: current.scores.map((team) =>
-                      team.id === result.teamId
-                        ? { ...team, score: team.score + result.pointsDelta! }
-                        : team,
-                    ),
-                  }
-                  : current,
-              );
-            }
-            if (result?.state) {
-              hasPreloadedRef.current = result.state.preloaded.length > 0;
-              setData(result.state);
-            } else if (remaining.length <= 4 && inFlightPatchesRef.current <= 1) {
-              window.setTimeout(() => {
-                if (inFlightPatchesRef.current === 0) void refresh(true);
-              }, 50);
-            }
-          })
-          .catch((cause) => {
-            setData(previousData);
-            const msg =
-              cause instanceof Error ? cause.message : "Turn action failed.";
-            if (
-              msg.toLowerCase().includes("unavailable") ||
-              msg.toLowerCase().includes("fetch") ||
-              msg.toLowerCase().includes("empty response")
-            ) {
-              if (pausedAtRef.current === null) {
-                pausedAtRef.current = Date.now();
-                pausedTurnIdRef.current = turnIdRef.current;
-              }
-              setServicePaused(true);
-            }
-            setError(msg);
-          })
-          .finally(() => {
-            inFlightPatchesRef.current = Math.max(
-              0,
-              inFlightPatchesRef.current - 1,
-            );
-          });
-        return;
-      }
-
       setBusy(true);
+      inFlightPatchesRef.current += 1;
       setPendingAction(action);
       setError("");
       try {
@@ -588,6 +418,10 @@ export function PlayRoom({
         }
         setError(msg);
       } finally {
+        inFlightPatchesRef.current = Math.max(
+          0,
+          inFlightPatchesRef.current - 1,
+        );
         setBusy(false);
         setPendingAction(null);
       }
