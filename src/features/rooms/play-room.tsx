@@ -101,6 +101,7 @@ export function PlayRoom({
   const shownPromptId = useRef<string | null>(null);
   const refreshSequence = useRef(0);
   const optimisticEpochRef = useRef(0);
+  const turnOptimisticRef = useRef<string | null>(null);
   const inFlightPatchesRef = useRef(0);
   const hasDataRef = useRef(false);
   const hasPreloadedRef = useRef(false);
@@ -150,14 +151,34 @@ export function PlayRoom({
       }
       if (next.preloaded.length > 0) hasPreloadedRef.current = true;
       setClockOffset(next.serverNow - Date.now());
-      setData((prev) =>
-        !isNewTurn &&
-        prev &&
-        next.preloaded.length === 0 &&
-        prev.preloaded.length > 0
-          ? { ...next, preloaded: prev.preloaded }
-          : next,
-      );
+      setData((prev) => {
+        if (!prev || isNewTurn || next.game.status === "results") {
+          return next;
+        }
+        const keepDescriberPrompt =
+          Boolean(next.turn?.isDescriber) &&
+          turnOptimisticRef.current === next.turn?.id;
+        const mergedQuestion =
+          keepDescriberPrompt && prev.question
+            ? next.question?.id === prev.question.id
+              ? next.question
+              : prev.question
+            : next.question;
+        const mergedCard =
+          keepDescriberPrompt && prev.card ? prev.card : next.card;
+        const mergedPreloaded =
+          next.preloaded.length === 0 && prev.preloaded.length > 0
+            ? prev.preloaded
+            : keepDescriberPrompt && prev.preloaded.length > 0
+              ? prev.preloaded
+              : next.preloaded;
+        return {
+          ...next,
+          card: mergedCard,
+          question: mergedQuestion,
+          preloaded: mergedPreloaded,
+        };
+      });
       if (pausedAtRef.current !== null) {
         const pausedMs = Date.now() - pausedAtRef.current;
         const pausedTurnId = pausedTurnIdRef.current;
@@ -187,7 +208,7 @@ export function PlayRoom({
                 setData(body.state);
               }
             })
-            .catch(() => {});
+            .catch(() => { });
         }
       } else {
         setServicePaused(false);
@@ -316,16 +337,16 @@ export function PlayRoom({
     : 0;
   const secondsLeft = data?.turn
     ? Math.max(
-        0,
-        Math.ceil(
-          (new Date(data.turn.endsAt).getTime() -
-            Math.max(
-              clock + clockOffset,
-              new Date(data.turn.startedAt).getTime(),
-            )) /
-            1000,
-        ),
-      )
+      0,
+      Math.ceil(
+        (new Date(data.turn.endsAt).getTime() -
+          Math.max(
+            clock + clockOffset,
+            new Date(data.turn.startedAt).getTime(),
+          )) /
+        1000,
+      ),
+    )
     : 0;
   const currentPlayer = data?.players.find(
     (player) => player.id === data.playerId,
@@ -372,20 +393,21 @@ export function PlayRoom({
           action === "correct"
             ? 1
             : action === "forbidden" &&
-                (data.game.mode === "classic" ||
-                  data.game.mode === "message_taboo")
+              (data.game.mode === "classic" ||
+                data.game.mode === "message_taboo")
               ? -1
               : 0;
         const remaining = filteredPreloaded.slice(1);
         const nextScores =
           optimisticDelta !== 0
             ? data.scores.map((team) =>
-                team.id === data.turn?.teamId
-                  ? { ...team, score: team.score + optimisticDelta }
-                  : team,
-              )
+              team.id === data.turn?.teamId
+                ? { ...team, score: team.score + optimisticDelta }
+                : team,
+            )
             : data.scores;
         optimisticEpochRef.current += 1;
+        turnOptimisticRef.current = data.turn.id;
         refreshSequence.current += 1;
         inFlightPatchesRef.current += 1;
         setData({
@@ -395,32 +417,32 @@ export function PlayRoom({
           card:
             data.game.mode === "classic"
               ? {
-                  id: nextPreloaded.id,
-                  targetWord: nextPreloaded.targetWord ?? "",
-                  forbiddenWords: nextPreloaded.forbiddenWords ?? [],
-                  category: nextPreloaded.category ?? "General",
-                }
+                id: nextPreloaded.id,
+                targetWord: nextPreloaded.targetWord ?? "",
+                forbiddenWords: nextPreloaded.forbiddenWords ?? [],
+                category: nextPreloaded.category ?? "General",
+              }
               : data.card,
           question:
             data.game.mode !== "classic"
               ? {
-                  id: nextPreloaded.id,
-                  mode: nextPreloaded.mode ?? data.game.mode,
-                  prompt: nextPreloaded.prompt ?? "",
-                  choices: nextPreloaded.choices ?? null,
-                  clues:
-                    (nextPreloaded.mode ?? data.game.mode) === "guess_sermon" &&
+                id: nextPreloaded.id,
+                mode: nextPreloaded.mode ?? data.game.mode,
+                prompt: nextPreloaded.prompt ?? "",
+                choices: nextPreloaded.choices ?? null,
+                clues:
+                  (nextPreloaded.mode ?? data.game.mode) === "guess_sermon" &&
                     Array.isArray(nextPreloaded.clues)
-                      ? nextPreloaded.clues.slice(0, 1)
-                      : nextPreloaded.clues,
-                  ...(nextPreloaded.mode === "message_taboo" ||
+                    ? nextPreloaded.clues.slice(0, 1)
+                    : nextPreloaded.clues,
+                ...(nextPreloaded.mode === "message_taboo" ||
                   data.game.mode === "message_taboo"
-                    ? {
-                        forbiddenWords: nextPreloaded.choices ?? [],
-                        answer: nextPreloaded.answer ?? "",
-                      }
-                    : {}),
-                }
+                  ? {
+                    forbiddenWords: nextPreloaded.choices ?? [],
+                    answer: nextPreloaded.answer ?? "",
+                  }
+                  : {}),
+              }
               : data.question,
         });
         setAnswerInput("");
@@ -462,13 +484,13 @@ export function PlayRoom({
               setData((current) =>
                 current
                   ? {
-                      ...current,
-                      scores: current.scores.map((team) =>
-                        team.id === result.teamId
-                          ? { ...team, score: team.score + result.pointsDelta! }
-                          : team,
-                      ),
-                    }
+                    ...current,
+                    scores: current.scores.map((team) =>
+                      team.id === result.teamId
+                        ? { ...team, score: team.score + result.pointsDelta! }
+                        : team,
+                    ),
+                  }
                   : current,
               );
             }
@@ -766,18 +788,18 @@ export function PlayRoom({
         ))}
       </div>
       {messageGame &&
-      data.question &&
-      (data.question.mode !== "message_taboo" ||
-        data.turn?.isDescriber ||
-        canCallTaboo) ? (
+        data.question &&
+        (data.question.mode !== "message_taboo" ||
+          data.turn?.isDescriber ||
+          canCallTaboo) ? (
         <div
           className={`active-word-card message-question-card word-card-color-${cardColorIndex}`}
         >
           <small>{data.question.mode.replaceAll("_", " ")}</small>
           <h2>{data.question.prompt}</h2>
           {data.question.mode === "guess_sermon" &&
-          data.turn?.isDescriber &&
-          Array.isArray(data.question.clues) ? (
+            data.turn?.isDescriber &&
+            Array.isArray(data.question.clues) ? (
             <>
               <small>CLUE {data.question.clues.length} OF 4</small>
               <ol className="message-clues">
@@ -788,8 +810,8 @@ export function PlayRoom({
             </>
           ) : null}
           {data.question.choices?.length &&
-          data.turn?.isDescriber &&
-          data.question.mode !== "message_taboo" ? (
+            data.turn?.isDescriber &&
+            data.question.mode !== "message_taboo" ? (
             <fieldset className="answer-choices">
               <legend>Choose your answer</legend>
               {data.question.choices.map((choice) => (
@@ -810,26 +832,26 @@ export function PlayRoom({
             data.question.hint &&
             data.question.mode !== "who_said_it" &&
             data.question.mode !== "message_taboo" && (
-            <div className="question-hint-control">
-              <button
-                type="button"
-                className="button button-outline"
-                disabled={hintShown}
-                onClick={() => setHintShown(true)}
-              >
-                {hintShown ? "Hint revealed" : "Reveal a hint"}
-              </button>
-              {hintShown && (
-                <span role="status">
-                  {data.question.hint.label ??
-                    `Starts with “${data.question.hint.firstLetter}”`}
-                </span>
-              )}
-            </div>
-          )}
+              <div className="question-hint-control">
+                <button
+                  type="button"
+                  className="button button-outline"
+                  disabled={hintShown}
+                  onClick={() => setHintShown(true)}
+                >
+                  {hintShown ? "Hint revealed" : "Reveal a hint"}
+                </button>
+                {hintShown && (
+                  <span role="status">
+                    {data.question.hint.label ??
+                      `Starts with “${data.question.hint.firstLetter}”`}
+                  </span>
+                )}
+              </div>
+            )}
           {data.question.mode === "message_taboo" &&
-          (data.turn?.isDescriber || canCallTaboo) &&
-          data.question.answer ? (
+            (data.turn?.isDescriber || canCallTaboo) &&
+            data.question.answer ? (
             <>
               <div className="forbidden-words">
                 <strong>{data.question.answer}</strong>
