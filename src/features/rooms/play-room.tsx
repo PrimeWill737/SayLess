@@ -115,7 +115,12 @@ export function PlayRoom({
         cache: "no-store",
       });
       const next = await readJsonSafe<
-        GameData & { error?: string; roomEnded?: boolean; removed?: boolean }
+        GameData & {
+          error?: string;
+          roomEnded?: boolean;
+          roomLobby?: boolean;
+          removed?: boolean;
+        }
       >(response);
       if (!next)
         throw new Error(
@@ -123,6 +128,10 @@ export function PlayRoom({
         );
       if (next.roomEnded || next.removed) {
         router.replace("/");
+        return;
+      }
+      if (next.roomLobby) {
+        router.replace(`/room/${roomCode}`);
         return;
       }
       if (!response.ok)

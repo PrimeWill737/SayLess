@@ -160,8 +160,11 @@ async function fetchPlayState(
     roomId: string;
     roomStatus: string;
   };
-  if (game.roomStatus === "ended" || game.status === "ended") {
+  if (game.roomStatus === "ended") {
     return { roomEnded: true as const };
+  }
+  if (game.status === "ended" && game.roomStatus === "lobby") {
+    return { roomLobby: true as const };
   }
   const turn = snapshot.turn as {
     id: string;
@@ -512,6 +515,11 @@ export async function GET(request: Request, context: Context) {
     if ("removed" in data && data.removed)
       return Response.json(
         { removed: true },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    if ("roomLobby" in data && data.roomLobby)
+      return Response.json(
+        { roomLobby: true },
         { headers: { "Cache-Control": "no-store" } },
       );
     return Response.json(data.payload, {
