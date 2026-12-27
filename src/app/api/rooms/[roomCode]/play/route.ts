@@ -18,6 +18,7 @@ const actionSchema = z
     answer: z.string().trim().max(180).optional(),
     pauseMs: z.number().int().min(500).max(120_000).optional(),
     turnId: z.string().uuid().optional(),
+    submittedAt: z.number().int().positive().optional(),
     idempotencyKey: z.string().uuid(),
     nextContentId: z.string().uuid().optional(),
   })
@@ -526,7 +527,6 @@ export async function GET(request: Request, context: Context) {
 }
 
 export async function PATCH(request: Request, context: Context) {
-  const patchStartedAt = Date.now();
   try {
     assertSameOrigin(request);
     if (!sql)
@@ -554,7 +554,7 @@ export async function PATCH(request: Request, context: Context) {
         await tx`select id from public.game_events where game_id=${game.id} and idempotency_key=${input.idempotencyKey}`;
       if (prior) return { ok: true, duplicate: true };
       const [turn] =
-        await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and t.status='active' order by t.turn_order desc limit 1 for update of t`;
+        await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,t.status,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and (t.id=${input.turnId ?? null}::uuid or (${input.turnId ?? null}::uuid is null and t.status='active')) order by t.turn_order desc limit 1 for update of t`;
       if (!turn) return { error: "There is no active turn.", httpStatus: 409 };
       if (input.turnId && input.turnId !== turn.id) {
         return { ok: true, staleTurn: true };
@@ -572,7 +572,18 @@ export async function PATCH(request: Request, context: Context) {
           eventName: "TIMER_RESUMED",
         };
       }
-      const timedOut = new Date(turn.ends_at).getTime() <= Date.now();
+      const submittedAt = Math.min(input.submittedAt ?? Date.now(), Date.now() + 1000);
+      const endsAt = new Date(turn.ends_at).getTime();
+      const submittedBeforeDeadline = submittedAt <= endsAt;
+      const latePointSubmission =
+        turn.status !== "active" &&
+        (input.action === "answer" || input.action === "correct") &&
+        submittedBeforeDeadline &&
+        Date.now() <= endsAt + 15_000;
+      if (turn.status !== "active" && !latePointSubmission) {
+        return { ok: true, staleTurn: true };
+      }
+      const timedOut = !submittedBeforeDeadline;
       const activeMode =
         game.mode === "sermon_battles" ? turn.round_mode : game.mode;
       const [actor] =
@@ -669,6 +680,19 @@ export async function PATCH(request: Request, context: Context) {
         }
       }
 
+      if (latePointSubmission) {
+        await notifyRoom(tx, game.room_id, "ANSWER_ACCEPTED");
+        return {
+          ok: true,
+          finished: false,
+          latePointSubmission: true,
+          pointsDelta,
+          teamId: turn.team_id as string,
+          roomId: game.room_id as string,
+          eventName: "ANSWER_ACCEPTED",
+        };
+      }
+
       const settings =
         typeof game.settings === "string"
           ? JSON.parse(game.settings)
@@ -724,13 +748,6 @@ export async function PATCH(request: Request, context: Context) {
             ? { cardId: nextContent.id }
             : { questionId: nextContent.id };
         await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
-        const serverWaitMs = Math.min(
-          15_000,
-          Math.max(0, Date.now() - patchStartedAt),
-        );
-        if (serverWaitMs >= 500) {
-          await tx`update public.turns set ends_at = ends_at + (${serverWaitMs} * interval '1 millisecond') where id=${turn.id}`;
-        }
         await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
         return {
           ok: true,

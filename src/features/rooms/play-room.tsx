@@ -91,8 +91,6 @@ export function PlayRoom({
   const [hintShown, setHintShown] = useState(false);
   const [cardColorIndex, setCardColorIndex] = useState(0);
   const [servicePaused, setServicePaused] = useState(false);
-  const pausedAtRef = useRef<number | null>(null);
-  const pausedTurnIdRef = useRef<string | null>(null);
   const [roomActionBusy, setRoomActionBusy] = useState<
     "leave" | "end_game" | null
   >(null);
@@ -146,6 +144,7 @@ export function PlayRoom({
         }
       }
       if (next.preloaded.length > 0) hasPreloadedRef.current = true;
+      setClock(Date.now());
       setClockOffset(next.serverNow - Date.now());
       setData((prev) => {
         if (!prev || isNewTurn || next.game.status === "results") {
@@ -159,40 +158,7 @@ export function PlayRoom({
               : next.preloaded,
         };
       });
-      if (pausedAtRef.current !== null) {
-        const pausedMs = Date.now() - pausedAtRef.current;
-        const pausedTurnId = pausedTurnIdRef.current;
-        pausedAtRef.current = null;
-        pausedTurnIdRef.current = null;
-        setServicePaused(false);
-        if (
-          pausedMs >= 1000 &&
-          next.game.status === "playing" &&
-          next.turn?.id &&
-          next.turn.id === pausedTurnId
-        ) {
-          void fetch(`/api/rooms/${roomCode}/play`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "resume_pause",
-              pauseMs: Math.min(120_000, pausedMs),
-              idempotencyKey: crypto.randomUUID(),
-            }),
-          })
-            .then(async (res) => {
-              if (!res.ok) return;
-              const body = await readJsonSafe<{ state?: GameData }>(res);
-              if (body?.state) {
-                setClockOffset(body.state.serverNow - Date.now());
-                setData(body.state);
-              }
-            })
-            .catch(() => { });
-        }
-      } else {
-        setServicePaused(false);
-      }
+      setServicePaused(false);
       setError("");
     },
     [roomCode, router],
@@ -224,10 +190,6 @@ export function PlayRoom({
         }
         consecutiveErrorsRef.current += 1;
         if (alive && hasDataRef.current) {
-          if (pausedAtRef.current === null) {
-            pausedAtRef.current = Date.now();
-            pausedTurnIdRef.current = turnIdRef.current;
-          }
           setServicePaused(true);
         }
         if (
@@ -295,10 +257,9 @@ export function PlayRoom({
   ]);
 
   useEffect(() => {
-    if (servicePaused || busy) return;
     const timer = window.setInterval(() => setClock(Date.now()), 250);
     return () => window.clearInterval(timer);
-  }, [busy, servicePaused]);
+  }, []);
   const promptId = data?.card?.id ?? data?.question?.id ?? null;
   useEffect(() => {
     if (!promptId || shownPromptId.current === promptId) return;
@@ -371,6 +332,7 @@ export function PlayRoom({
             action,
             answer,
             turnId: previousData.turn?.id,
+            submittedAt: Math.round(Date.now() + clockOffset),
             nextContentId,
             idempotencyKey: crypto.randomUUID(),
           }),
@@ -389,6 +351,7 @@ export function PlayRoom({
           lastSyncAtRef.current = Date.now();
           consecutiveErrorsRef.current = 0;
           hasPreloadedRef.current = state.preloaded.length > 0;
+          setClock(Date.now());
           setClockOffset(state.serverNow - Date.now());
           setData(state);
           if (state.turn?.id !== turnIdRef.current) {
@@ -410,10 +373,6 @@ export function PlayRoom({
           msg.toLowerCase().includes("fetch") ||
           msg.toLowerCase().includes("empty response")
         ) {
-          if (pausedAtRef.current === null) {
-            pausedAtRef.current = Date.now();
-            pausedTurnIdRef.current = turnIdRef.current;
-          }
           setServicePaused(true);
         }
         setError(msg);
@@ -426,7 +385,7 @@ export function PlayRoom({
         setPendingAction(null);
       }
     },
-    [busy, canCallTaboo, data, refresh, roomCode, secondsLeft],
+    [busy, canCallTaboo, clockOffset, data, refresh, roomCode, secondsLeft],
   );
 
   const handleRoomExit = useCallback(
@@ -612,7 +571,7 @@ export function PlayRoom({
           aria-live="off"
         >
           {secondsLeft}
-          <small>{servicePaused || busy ? "PAUSED" : "SEC"}</small>
+          <small>{servicePaused ? "SYNC" : "SEC"}</small>
         </div>
       </div>
       <div className="scoreboard">
