@@ -326,16 +326,9 @@ export function PlayRoom({
         return;
       const previousData = data;
       const currentPromptId = data.card?.id ?? data.question?.id;
-      const filteredPreloaded = data.preloaded.filter(
+      const nextPreloaded = data.preloaded.find(
         (item) => item.id !== currentPromptId,
       );
-      // Near the turn deadline the server may rotate to a different phase and
-      // choose that phase's question. Keep the current prompt until the server
-      // confirms progression so it cannot flash a second question.
-      const nextPreloaded =
-        secondsLeft > 5 ? filteredPreloaded[0] : undefined;
-      const nextContentId = nextPreloaded?.id;
-      const optimisticAdvance = Boolean(nextPreloaded);
       actionInFlightRef.current = true;
       setBusy(true);
       inFlightPatchesRef.current += 1;
@@ -344,38 +337,6 @@ export function PlayRoom({
       refreshSequence.current += 1;
       setError("");
       let refreshAfterAction = false;
-      if (optimisticAdvance && nextPreloaded) {
-        setData((current) => {
-          if (!current || current.turn?.id !== previousData.turn?.id)
-            return current;
-          const next = {
-            ...current,
-            preloaded: filteredPreloaded.slice(1),
-          };
-          if (typeof nextPreloaded.targetWord === "string") {
-            next.card = {
-              id: nextPreloaded.id,
-              targetWord: nextPreloaded.targetWord,
-              forbiddenWords: nextPreloaded.forbiddenWords ?? [],
-              category: nextPreloaded.category ?? "General",
-            };
-            next.question = null;
-          } else if (typeof nextPreloaded.prompt === "string") {
-            next.question = {
-              id: nextPreloaded.id,
-              mode: nextPreloaded.mode ?? current.game.mode,
-              prompt: nextPreloaded.prompt,
-              choices: nextPreloaded.choices ?? null,
-              clues: nextPreloaded.clues,
-              ...(typeof nextPreloaded.answer === "string"
-                ? { answer: nextPreloaded.answer }
-                : {}),
-            };
-            next.card = null;
-          }
-          return next;
-        });
-      }
       try {
         const response = await fetch(`/api/rooms/${roomCode}/play`, {
           method: "PATCH",
@@ -386,8 +347,7 @@ export function PlayRoom({
             turnId: previousData.turn?.id,
             currentContentId: currentPromptId,
             submittedAt: Math.round(Date.now() + clockOffset),
-            nextContentId,
-            nextContent: nextPreloaded ?? undefined,
+            nextContentId: nextPreloaded?.id,
             idempotencyKey: crypto.randomUUID(),
           }),
         });
@@ -416,12 +376,7 @@ export function PlayRoom({
               : current,
           );
         }
-        refreshAfterAction = Boolean(
-          result?.stalePrompt ||
-            result?.staleTurn ||
-            !result?.sameTurn ||
-            !optimisticAdvance,
-        );
+        refreshAfterAction = true;
         setAnswerInput("");
       } catch (cause) {
         setData(previousData);

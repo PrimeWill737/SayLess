@@ -674,7 +674,7 @@ export async function PATCH(request: Request, context: Context) {
             };
           if (effectiveAction === "answer") {
             const [question] =
-              await tx`select canonical_answer,accepted_answers from public.message_questions where id=${turn.question_id} and mode=${activeMode} and active=true and review_status='published'`;
+              await tx`select canonical_answer,accepted_answers from public.message_questions where id=${activeContentId} and mode=${activeMode}`;
             if (!question)
               return {
                 error: "This question is no longer available.",
