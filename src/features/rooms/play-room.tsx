@@ -96,6 +96,7 @@ export function PlayRoom({
   const shownPromptId = useRef<string | null>(null);
   const refreshSequence = useRef(0);
   const inFlightPatchesRef = useRef(0);
+  const actionInFlightRef = useRef(false);
   const hasDataRef = useRef(false);
   const hasPreloadedRef = useRef(false);
   const lastSyncAtRef = useRef(0);
@@ -360,6 +361,7 @@ export function PlayRoom({
     ) => {
       if (
         busy ||
+        actionInFlightRef.current ||
         !data?.turn ||
         (!data.turn.isDescriber &&
           !(action === "skip" && secondsLeft === 0) &&
@@ -374,6 +376,7 @@ export function PlayRoom({
       const nextPreloaded = filteredPreloaded[0];
       const nextContentId = nextPreloaded?.id;
       const optimisticAdvance = Boolean(nextPreloaded);
+      actionInFlightRef.current = true;
       setBusy(true);
       inFlightPatchesRef.current += 1;
       setError("");
@@ -467,6 +470,7 @@ export function PlayRoom({
         }
         setError(msg);
       } finally {
+        actionInFlightRef.current = false;
         inFlightPatchesRef.current = Math.max(
           0,
           inFlightPatchesRef.current - 1,
@@ -514,6 +518,7 @@ export function PlayRoom({
       data?.turn &&
       data.game.status === "playing" &&
       !timeoutSent.current &&
+      !actionInFlightRef.current &&
       !busy
     ) {
       timeoutSent.current = true;
