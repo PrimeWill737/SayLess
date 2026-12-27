@@ -396,9 +396,26 @@ export function PlayRoom({
           sameTurn?: boolean;
           stalePrompt?: boolean;
           staleTurn?: boolean;
+          pointsDelta?: number;
+          teamId?: string;
         }>(response);
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
+        if (result?.teamId && typeof result.pointsDelta === "number") {
+          const { teamId, pointsDelta } = result;
+          setData((current) =>
+            current
+              ? {
+                  ...current,
+                  scores: current.scores.map((team) =>
+                    team.id === teamId
+                      ? { ...team, score: team.score + pointsDelta }
+                      : team,
+                  ),
+                }
+              : current,
+          );
+        }
         refreshAfterAction = Boolean(
           result?.stalePrompt ||
             result?.staleTurn ||

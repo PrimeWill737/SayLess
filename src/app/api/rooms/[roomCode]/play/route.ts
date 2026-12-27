@@ -686,33 +686,33 @@ export async function PATCH(request: Request, context: Context) {
             : effectiveAction;
         let pointsDelta = 0;
         let scoreReason: "correct" | "forbidden" | null = null;
-        if (latePointSubmission) {
-          if (effectiveAction === "correct" || answerCorrect) {
-            pointsDelta = pointsForCorrect(
-              activeMode,
-              (Date.now() - new Date(turn.started_at).getTime()) / 1000,
-            );
-            scoreReason = "correct";
-          } else if (
-            effectiveAction === "forbidden" &&
-            (activeMode === "classic" || activeMode === "message_taboo")
-          ) {
-            pointsDelta = -1;
-            scoreReason = "forbidden";
-          }
+        if (effectiveAction === "correct" || answerCorrect) {
+          pointsDelta = pointsForCorrect(
+            activeMode,
+            (Date.now() - new Date(turn.started_at).getTime()) / 1000,
+          );
+          scoreReason = "correct";
+        } else if (
+          effectiveAction === "forbidden" &&
+          (activeMode === "classic" || activeMode === "message_taboo")
+        ) {
+          pointsDelta = -1;
+          scoreReason = "forbidden";
         }
         const [event] =
           await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},${eventType},${JSON.stringify({ cardId: turn.card_id, questionId: turn.question_id, answer: effectiveAction === "answer" ? input.answer : null, timedOut, answerCorrect, pointsDelta, scoreReason })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing returning id`;
         if (!event) return { ok: true, duplicate: true };
+        if (pointsDelta !== 0 && scoreReason) {
+          await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${pointsDelta},${scoreReason},${event.id}) on conflict (source_event_id) do nothing`;
+        }
 
         if (latePointSubmission) {
-          if (pointsDelta !== 0 && scoreReason) {
-            await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${pointsDelta},${scoreReason},${event.id}) on conflict (source_event_id) do nothing`;
-          }
           return {
             ok: true,
             finished: false,
             latePointSubmission: true,
+            pointsDelta,
+            teamId: turn.team_id as string,
             roomId: game.room_id as string,
             eventName: "ANSWER_ACCEPTED",
           };
@@ -765,6 +765,8 @@ export async function PATCH(request: Request, context: Context) {
               ok: true,
               roomId: game.room_id as string,
               eventName: "TURN_ADVANCED",
+            pointsDelta,
+            teamId: turn.team_id as string,
             };
           }
           const roundSettings =
@@ -776,6 +778,8 @@ export async function PATCH(request: Request, context: Context) {
             ok: true,
             finished: false,
             sameTurn: true,
+            pointsDelta,
+            teamId: turn.team_id as string,
             roomId: game.room_id as string,
             eventName: "WORD_ADVANCED",
           };
@@ -783,84 +787,6 @@ export async function PATCH(request: Request, context: Context) {
 
         await tx`update public.turns set status='ended' where id=${turn.id}`;
         await tx`update public.rounds set status='ended',ended_at=now() where id=${turn.round_id}`;
-        const pendingScores = await tx<
-          {
-            eventId: string;
-            playerId: string;
-            eventType: string;
-            mode: string;
-            payload: Record<string, unknown>;
-            elapsedSeconds: number;
-            canonicalAnswer: string | null;
-            acceptedAnswers: unknown;
-          }[]
-        >`
-          select e.id as "eventId",e.actor_player_id as "playerId",
-                 e.event_type as "eventType",rd.mode,
-                 e.payload,coalesce(extract(epoch from (e.created_at-t.started_at)),0)::float8 as "elapsedSeconds",
-                 q.canonical_answer as "canonicalAnswer",q.accepted_answers as "acceptedAnswers"
-          from public.game_events e
-          join public.rounds rd on rd.id=e.round_id
-          join public.turns t on t.round_id=rd.id
-          left join public.message_questions q
-            on q.id=nullif(e.payload->>'questionId','')::uuid
-          where e.round_id=${turn.round_id}
-            and e.event_type in ('correct','forbidden','answer_submitted')
-            and not exists (
-              select 1 from public.score_ledger sl where sl.source_event_id=e.id
-            )
-          order by e.created_at
-        `;
-        const scoreEntries = pendingScores.flatMap((event) => {
-          let pointsDelta = 0;
-          let reason: "correct" | "forbidden" | null = null;
-          if (event.eventType === "correct") {
-            pointsDelta = pointsForCorrect(event.mode, event.elapsedSeconds);
-            reason = "correct";
-          } else if (
-            event.eventType === "forbidden" &&
-            (event.mode === "classic" || event.mode === "message_taboo")
-          ) {
-            pointsDelta = -1;
-            reason = "forbidden";
-          } else if (
-            event.eventType === "answer_submitted" &&
-            event.payload.answer != null &&
-            event.canonicalAnswer
-          ) {
-            const accepted = normalizeStringArray(event.acceptedAnswers) ?? [];
-            if (
-              matchesAcceptedAnswer(String(event.payload.answer), [
-                event.canonicalAnswer,
-                ...accepted,
-              ])
-            ) {
-              pointsDelta = pointsForCorrect(event.mode, event.elapsedSeconds);
-              reason = "correct";
-            }
-          }
-          return pointsDelta !== 0 && reason
-            ? [{
-                eventId: event.eventId,
-                playerId: event.playerId,
-                pointsDelta,
-                reason,
-              }]
-            : [];
-        });
-        if (scoreEntries.length > 0) {
-          await tx`
-            insert into public.score_ledger (
-              game_id,team_id,player_id,points_delta,reason,source_event_id
-            )
-            select ${game.id},${turn.team_id},score."playerId",
-                   score."pointsDelta",score.reason,score."eventId"
-            from jsonb_to_recordset(${JSON.stringify(scoreEntries)}::jsonb) as score(
-              "eventId" uuid,"playerId" uuid,"pointsDelta" smallint,reason text
-            )
-            on conflict (source_event_id) do nothing
-          `;
-        }
         const [scores] =
           await tx`select coalesce(max(team_score),0)::int as max_score from (select coalesce(sum(points_delta),0) as team_score from public.score_ledger where game_id=${game.id} group by team_id) totals`;
         const [members] =
@@ -881,6 +807,8 @@ export async function PATCH(request: Request, context: Context) {
           return {
             ok: true,
             finished: true,
+            pointsDelta,
+            teamId: turn.team_id as string,
             roomId: game.room_id as string,
             eventName: "GAME_ENDED",
           };
@@ -939,6 +867,8 @@ export async function PATCH(request: Request, context: Context) {
           return {
             ok: true,
             finished: true,
+            pointsDelta,
+            teamId: turn.team_id as string,
             roomId: game.room_id as string,
             eventName: "GAME_ENDED",
           };
@@ -963,6 +893,8 @@ export async function PATCH(request: Request, context: Context) {
           ok: true,
           finished: false,
           timedOut,
+          pointsDelta,
+          teamId: turn.team_id as string,
           roomId: game.room_id as string,
           eventName,
         };
