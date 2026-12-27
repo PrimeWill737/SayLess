@@ -18,12 +18,19 @@ const actionSchema = z
     answer: z.string().trim().max(180).optional(),
     pauseMs: z.number().int().min(500).max(120_000).optional(),
     turnId: z.string().uuid().optional(),
+    currentContentId: z.string().uuid().optional(),
     submittedAt: z.number().int().positive().optional(),
     idempotencyKey: z.string().uuid(),
     nextContentId: z.string().uuid().optional(),
     nextContent: z.record(z.string(), z.unknown()).optional(),
   })
   .superRefine((value, context) => {
+    if (value.action !== "resume_pause" && !value.currentContentId)
+      context.addIssue({
+        code: "custom",
+        message: "The current prompt is required",
+        path: ["currentContentId"],
+      });
     if (value.action === "answer" && !value.answer)
       context.addIssue({
         code: "custom",
@@ -568,6 +575,7 @@ export async function PATCH(request: Request, context: Context) {
       if (room) {
         broadcastRoomEvent(room.id, "ACTION_PENDING", {
           turnId: input.turnId,
+          currentContentId: input.currentContentId ?? null,
           action: input.action,
           nextContentId: input.nextContentId ?? null,
           nextContent: input.nextContent ?? null,
@@ -623,6 +631,13 @@ export async function PATCH(request: Request, context: Context) {
         const timedOut = !submittedBeforeDeadline;
         const activeMode =
           game.mode === "sermon_battles" ? turn.round_mode : game.mode;
+        const activeContentId =
+          activeMode === "classic" ? turn.card_id : turn.question_id;
+        if (
+          input.currentContentId &&
+          input.currentContentId !== activeContentId
+        )
+          return { ok: true, stalePrompt: true };
         const [actor] =
           await tx`select team_id from public.room_members where room_id=${game.room_id} and player_id=${guest.playerId} and status='active'`;
         const opponentTabooCall =

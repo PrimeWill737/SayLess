@@ -221,6 +221,7 @@ export function PlayRoom({
             type?: string;
             payload?: {
               turnId?: string;
+              currentContentId?: string;
               nextContent?: Record<string, unknown> | null;
             };
           };
@@ -230,6 +231,14 @@ export function PlayRoom({
             if (content?.id) {
               setData((current) => {
                 if (!current || current.turn?.id !== parsed.payload?.turnId)
+                  return current;
+                const currentPromptId =
+                  current.card?.id ?? current.question?.id;
+                const alreadyAdvanced = currentPromptId === String(content.id);
+                if (
+                  !alreadyAdvanced &&
+                  currentPromptId !== parsed.payload?.currentContentId
+                )
                   return current;
                 const next = {
                   ...current,
@@ -424,6 +433,7 @@ export function PlayRoom({
             action,
             answer,
             turnId: previousData.turn?.id,
+            currentContentId: currentPromptId,
             submittedAt: Math.round(Date.now() + clockOffset),
             nextContentId,
             nextContent: nextPreloaded ?? undefined,
@@ -433,6 +443,7 @@ export function PlayRoom({
         const result = await readJsonSafe<{
           error?: string;
           sameTurn?: boolean;
+          stalePrompt?: boolean;
           serverNow?: number;
           state?: GameData;
         }>(response);
@@ -459,7 +470,7 @@ export function PlayRoom({
               timeoutSent.current = false;
             }, 350);
           }
-        } else if (!optimisticAdvance) await refresh(true);
+        } else if (result?.stalePrompt || !optimisticAdvance) await refresh(true);
         setAnswerInput("");
       } catch (cause) {
         setData(previousData);
