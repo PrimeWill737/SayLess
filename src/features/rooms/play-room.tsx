@@ -885,14 +885,7 @@ export function PlayRoom({
             disabled={busy || secondsLeft === 0}
             onClick={() => void submit("forbidden")}
           >
-            {pendingAction === "forbidden" ? (
-              <>
-                Calling TABOO
-                <FancyLoader />
-              </>
-            ) : (
-              "TABOO"
-            )}
+            TABOO
           </button>
           <span>Tap if the active player says a forbidden word.</span>
         </div>
