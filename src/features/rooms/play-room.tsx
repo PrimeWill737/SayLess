@@ -84,9 +84,6 @@ export function PlayRoom({
   const [clock, setClock] = useState(() => Date.now());
   const [clockOffset, setClockOffset] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [pendingAction, setPendingAction] = useState<
-    "correct" | "skip" | "forbidden" | "answer" | null
-  >(null);
   const [answerInput, setAnswerInput] = useState("");
   const [hintShown, setHintShown] = useState(false);
   const [cardColorIndex, setCardColorIndex] = useState(0);
@@ -379,7 +376,6 @@ export function PlayRoom({
       const optimisticAdvance = Boolean(nextPreloaded);
       setBusy(true);
       inFlightPatchesRef.current += 1;
-      setPendingAction(action);
       setError("");
       if (optimisticAdvance && nextPreloaded) {
         setData((current) => {
@@ -476,7 +472,6 @@ export function PlayRoom({
           inFlightPatchesRef.current - 1,
         );
         setBusy(false);
-        setPendingAction(null);
       }
     },
     [busy, canCallTaboo, clockOffset, data, refresh, roomCode, secondsLeft],
@@ -817,26 +812,14 @@ export function PlayRoom({
               disabled={busy || secondsLeft === 0}
               onClick={() => void submit("correct")}
             >
-              {pendingAction === "correct" ? (
-                <>
-                  <FancyLoader /> Correct +1
-                </>
-              ) : (
-                "Correct +1"
-              )}
+              Correct +1
             </button>
             <button
               className="button button-outline"
               disabled={busy}
               onClick={() => void submit("skip")}
             >
-              {pendingAction === "skip" ? (
-                <>
-                  <FancyLoader /> Skip
-                </>
-              ) : (
-                "Skip"
-              )}
+              Skip
             </button>
           </div>
         )}
@@ -865,13 +848,7 @@ export function PlayRoom({
               className="button button-dark"
               disabled={busy || secondsLeft === 0 || !answerInput.trim()}
             >
-              {pendingAction === "answer" ? (
-                <>
-                  <FancyLoader /> Submitting
-                </>
-              ) : (
-                "Submit answer"
-              )}
+              Submit answer
             </button>
             <button
               type="button"
@@ -879,13 +856,7 @@ export function PlayRoom({
               disabled={busy}
               onClick={() => void submit("skip")}
             >
-              {pendingAction === "skip" ? (
-                <>
-                  <FancyLoader /> Skip
-                </>
-              ) : (
-                "Skip"
-              )}
+              Skip
             </button>
           </form>
         )}
@@ -896,28 +867,14 @@ export function PlayRoom({
             disabled={busy || !data.card}
             onClick={() => void submit("correct")}
           >
-            {pendingAction === "correct" ? (
-              <>
-                Loading next word
-                <FancyLoader />
-              </>
-            ) : (
-              "Correct +1"
-            )}
+            Correct +1
           </button>
           <button
             className="button button-outline"
             disabled={busy || !data.card}
             onClick={() => void submit("skip")}
           >
-            {pendingAction === "skip" ? (
-              <>
-                Loading next word
-                <FancyLoader />
-              </>
-            ) : (
-              "Skip"
-            )}
+            Skip
           </button>
         </div>
       )}
