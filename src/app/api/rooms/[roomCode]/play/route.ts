@@ -8,7 +8,7 @@ import {
   sermonCluePoints,
 } from "@/features/game-engine/rules";
 import { sql, withDbRetry } from "@/lib/db";
-import { broadcastRoomEvent, notifyRoom } from "@/lib/realtime/room-events";
+import { broadcastRoomEvent } from "@/lib/realtime/room-events";
 import { MESSAGE_MODES } from "@/features/message/ingestion";
 export const runtime = "nodejs";
 type Context = { params: Promise<{ roomCode: string }> };
@@ -50,6 +50,15 @@ function normalizeStringArray(value: unknown): string[] | null {
     }
   }
   return null;
+}
+
+function pointsForCorrect(mode: string, elapsedSeconds: number) {
+  if (mode === "classic" || mode === "message_taboo") return 1;
+  if (mode === "guess_sermon") {
+    const clueNumber = Math.min(4, Math.floor(Math.max(0, elapsedSeconds) / 15) + 1);
+    return sermonCluePoints(clueNumber);
+  }
+  return mode === "scripture_challenge" ? 50 : 20;
 }
 
 async function lookupCode(context: Context) {
@@ -563,25 +572,6 @@ export async function PATCH(request: Request, context: Context) {
     if (!code)
       return Response.json({ error: "Room not found." }, { status: 404 });
     const input = actionSchema.parse(await request.json());
-    // Fan out the pause and next prompt before answer validation/scoring starts.
-    // Clients use this event to keep the room visually in lockstep while the
-    // durable transaction below is still running.
-    if (["answer", "skip", "correct", "forbidden"].includes(input.action)) {
-      const [room] = await withDbRetry(
-        () => sql!`select r.id from public.rooms r
-          join public.room_members m on m.room_id=r.id and m.player_id=${guest.playerId} and m.status='active'
-          where r.code=${code} and r.expires_at>now()`,
-      );
-      if (room) {
-        broadcastRoomEvent(room.id, "ACTION_PENDING", {
-          turnId: input.turnId,
-          currentContentId: input.currentContentId ?? null,
-          action: input.action,
-          nextContentId: input.nextContentId ?? null,
-          nextContent: input.nextContent ?? null,
-        });
-      }
-    }
     const result = await withDbRetry(() =>
       sql!.begin(async (tx) => {
         const [game] =
@@ -605,7 +595,6 @@ export async function PATCH(request: Request, context: Context) {
           );
           await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},'resume_pause',${JSON.stringify({ pauseMs })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing`;
           await tx`update public.turns set ends_at = ends_at + (${pauseMs} * interval '1 millisecond') where id=${turn.id}`;
-          await notifyRoom(tx, game.room_id, "TIMER_RESUMED");
           return {
             ok: true,
             finished: false,
@@ -671,7 +660,7 @@ export async function PATCH(request: Request, context: Context) {
               error: "Submit an answer or skip this question.",
               httpStatus: 400,
             };
-          if (effectiveAction === "answer") {
+          if (effectiveAction === "answer" && latePointSubmission) {
             const [question] =
               await tx`select canonical_answer,accepted_answers from public.message_questions where id=${turn.question_id} and mode=${activeMode} and active=true and review_status='published'`;
             if (!question)
@@ -691,55 +680,41 @@ export async function PATCH(request: Request, context: Context) {
           };
         const eventType =
           effectiveAction === "answer"
-            ? answerCorrect
-              ? "correct"
-              : "incorrect"
+            ? latePointSubmission
+              ? answerCorrect
+                ? "correct"
+                : "incorrect"
+              : "answer_submitted"
             : effectiveAction;
-        const [event] =
-          await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},${eventType},${JSON.stringify({ cardId: turn.card_id, questionId: turn.question_id, timedOut, answerCorrect })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing returning id`;
-        if (!event) return { ok: true, duplicate: true };
         let pointsDelta = 0;
-        if (effectiveAction === "correct" || answerCorrect) {
-          const clueNumber = Math.min(
-            4,
-            Math.floor(
-              Math.max(
-                0,
-                (Date.now() - new Date(turn.started_at).getTime()) / 1000,
-              ) / 15,
-            ) + 1,
-          );
-          const points =
-            activeMode === "classic" || activeMode === "message_taboo"
-              ? 1
-              : activeMode === "guess_sermon"
-                ? sermonCluePoints(clueNumber)
-                : activeMode === "scripture_challenge"
-                  ? 50
-                  : activeMode === "complete_quote"
-                    ? 20
-                    : 20;
-          pointsDelta = points;
-          await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${points},'correct',${event.id})`;
-        } else if (
-          effectiveAction === "forbidden" &&
-          (activeMode === "classic" || activeMode === "message_taboo")
-        ) {
-          pointsDelta = -1;
-          await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},-1,'forbidden',${event.id})`;
-          if (opponentTabooCall) {
-            await notifyRoom(tx, game.room_id, "TABOO_CALLED");
+        let scoreReason: "correct" | "forbidden" | null = null;
+        if (latePointSubmission) {
+          if (effectiveAction === "correct" || answerCorrect) {
+            pointsDelta = pointsForCorrect(
+              activeMode,
+              (Date.now() - new Date(turn.started_at).getTime()) / 1000,
+            );
+            scoreReason = "correct";
+          } else if (
+            effectiveAction === "forbidden" &&
+            (activeMode === "classic" || activeMode === "message_taboo")
+          ) {
+            pointsDelta = -1;
+            scoreReason = "forbidden";
           }
         }
+        const [event] =
+          await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},${eventType},${JSON.stringify({ cardId: turn.card_id, questionId: turn.question_id, answer: effectiveAction === "answer" ? input.answer : null, timedOut, answerCorrect, pointsDelta, scoreReason })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing returning id`;
+        if (!event) return { ok: true, duplicate: true };
 
         if (latePointSubmission) {
-          await notifyRoom(tx, game.room_id, "ANSWER_ACCEPTED");
+          if (pointsDelta !== 0 && scoreReason) {
+            await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${pointsDelta},${scoreReason},${event.id}) on conflict (source_event_id) do nothing`;
+          }
           return {
             ok: true,
             finished: false,
             latePointSubmission: true,
-            pointsDelta,
-            teamId: turn.team_id as string,
             roomId: game.room_id as string,
             eventName: "ANSWER_ACCEPTED",
           };
@@ -788,7 +763,6 @@ export async function PATCH(request: Request, context: Context) {
             }
           }
           if (!nextContent) {
-            await notifyRoom(tx, game.room_id, "TURN_ADVANCED");
             return {
               ok: true,
               roomId: game.room_id as string,
@@ -800,13 +774,10 @@ export async function PATCH(request: Request, context: Context) {
               ? { cardId: nextContent.id }
               : { questionId: nextContent.id };
           await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
-          await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
           return {
             ok: true,
             finished: false,
             sameTurn: true,
-            pointsDelta,
-            teamId: turn.team_id as string,
             roomId: game.room_id as string,
             eventName: "WORD_ADVANCED",
           };
@@ -814,6 +785,84 @@ export async function PATCH(request: Request, context: Context) {
 
         await tx`update public.turns set status='ended' where id=${turn.id}`;
         await tx`update public.rounds set status='ended',ended_at=now() where id=${turn.round_id}`;
+        const pendingScores = await tx<
+          {
+            eventId: string;
+            playerId: string;
+            eventType: string;
+            mode: string;
+            payload: Record<string, unknown>;
+            elapsedSeconds: number;
+            canonicalAnswer: string | null;
+            acceptedAnswers: unknown;
+          }[]
+        >`
+          select e.id as "eventId",e.actor_player_id as "playerId",
+                 e.event_type as "eventType",rd.mode,
+                 e.payload,coalesce(extract(epoch from (e.created_at-t.started_at)),0)::float8 as "elapsedSeconds",
+                 q.canonical_answer as "canonicalAnswer",q.accepted_answers as "acceptedAnswers"
+          from public.game_events e
+          join public.rounds rd on rd.id=e.round_id
+          join public.turns t on t.round_id=rd.id
+          left join public.message_questions q
+            on q.id=nullif(e.payload->>'questionId','')::uuid
+          where e.round_id=${turn.round_id}
+            and e.event_type in ('correct','forbidden','answer_submitted')
+            and not exists (
+              select 1 from public.score_ledger sl where sl.source_event_id=e.id
+            )
+          order by e.created_at
+        `;
+        const scoreEntries = pendingScores.flatMap((event) => {
+          let pointsDelta = 0;
+          let reason: "correct" | "forbidden" | null = null;
+          if (event.eventType === "correct") {
+            pointsDelta = pointsForCorrect(event.mode, event.elapsedSeconds);
+            reason = "correct";
+          } else if (
+            event.eventType === "forbidden" &&
+            (event.mode === "classic" || event.mode === "message_taboo")
+          ) {
+            pointsDelta = -1;
+            reason = "forbidden";
+          } else if (
+            event.eventType === "answer_submitted" &&
+            event.payload.answer != null &&
+            event.canonicalAnswer
+          ) {
+            const accepted = normalizeStringArray(event.acceptedAnswers) ?? [];
+            if (
+              matchesAcceptedAnswer(String(event.payload.answer), [
+                event.canonicalAnswer,
+                ...accepted,
+              ])
+            ) {
+              pointsDelta = pointsForCorrect(event.mode, event.elapsedSeconds);
+              reason = "correct";
+            }
+          }
+          return pointsDelta !== 0 && reason
+            ? [{
+                eventId: event.eventId,
+                playerId: event.playerId,
+                pointsDelta,
+                reason,
+              }]
+            : [];
+        });
+        if (scoreEntries.length > 0) {
+          await tx`
+            insert into public.score_ledger (
+              game_id,team_id,player_id,points_delta,reason,source_event_id
+            )
+            select ${game.id},${turn.team_id},score."playerId",
+                   score."pointsDelta",score.reason,score."eventId"
+            from jsonb_to_recordset(${JSON.stringify(scoreEntries)}::jsonb) as score(
+              "eventId" uuid,"playerId" uuid,"pointsDelta" smallint,reason text
+            )
+            on conflict (source_event_id) do nothing
+          `;
+        }
         const [scores] =
           await tx`select coalesce(max(team_score),0)::int as max_score from (select coalesce(sum(points_delta),0) as team_score from public.score_ledger where game_id=${game.id} group by team_id) totals`;
         const [members] =
@@ -831,7 +880,6 @@ export async function PATCH(request: Request, context: Context) {
             await tx`select case when count(*) filter (where score = top_score) = 1 then (array_agg(team_id order by score desc))[1] else null end as team_id from (select tm.id as team_id,coalesce(sum(sl.points_delta),0) as score,max(coalesce(sum(sl.points_delta),0)) over () as top_score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.room_id} group by tm.id) ranked`;
           await tx`update public.games set status='results',ended_at=now(),winner_team_id=${winner?.team_id ?? null} where id=${game.id}`;
           await tx`update public.rooms set status='results' where id=${game.room_id}`;
-          await notifyRoom(tx, game.room_id, "GAME_ENDED");
           return {
             ok: true,
             finished: true,
@@ -890,7 +938,6 @@ export async function PATCH(request: Request, context: Context) {
         if (!nextPlayer || !nextContent) {
           await tx`update public.games set status='results',ended_at=now() where id=${game.id}`;
           await tx`update public.rooms set status='results' where id=${game.room_id}`;
-          await notifyRoom(tx, game.room_id, "GAME_ENDED");
           return {
             ok: true,
             finished: true,
@@ -911,10 +958,9 @@ export async function PATCH(request: Request, context: Context) {
         await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now()+interval '2 seconds',now()+(${seconds}+2)*interval '1 second',${nextRoundNumber})`;
         await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
         const eventName =
-          effectiveAction === "correct" || answerCorrect
+            effectiveAction === "correct"
             ? "ANSWER_ACCEPTED"
             : "TURN_ADVANCED";
-        await notifyRoom(tx, game.room_id, eventName);
         return {
           ok: true,
           finished: false,
@@ -932,28 +978,8 @@ export async function PATCH(request: Request, context: Context) {
     if ("roomId" in result && result.roomId && result.eventName) {
       broadcastRoomEvent(result.roomId, result.eventName);
     }
-    let state: Awaited<ReturnType<typeof fetchPlayState>> | undefined;
-    try {
-      // Skip has no score payload to return. Let the room event reconcile
-      // clients and avoid a second full snapshot query on the hot path.
-      if (input.action !== "skip") {
-        state = await withDbRetry(() => fetchPlayState(code, guest.playerId));
-      }
-    } catch (stateError) {
-      // The action already committed. Do not report a failed action just
-      // because the follow-up snapshot read needs the client's next poll.
-      console.error("Committed game action snapshot failed", stateError);
-    }
     return Response.json(
-      {
-        ...result,
-        ...(!state ||
-        ("notFound" in state && state.notFound) ||
-        ("roomEnded" in state && state.roomEnded) ||
-        ("removed" in state && state.removed)
-          ? {}
-          : { state: state.payload }),
-      },
+      result,
       {
         headers: { "Cache-Control": "no-store" },
       },

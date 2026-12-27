@@ -1545,6 +1545,16 @@ input:focus-visible {
   background: #f1efe8;
   font-size: 12px;
 }
+.score-team-details {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.score-team-details small {
+  color: #666b66;
+  font-size: 11px;
+  line-height: 1.4;
+}
 .score-row b {
   color: var(--purple);
   font-size: 20px;

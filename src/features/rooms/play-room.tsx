@@ -219,63 +219,8 @@ export function PlayRoom({
         try {
           const parsed = JSON.parse(message.data) as {
             type?: string;
-            payload?: {
-              turnId?: string;
-              currentContentId?: string;
-              nextContent?: Record<string, unknown> | null;
-            };
           };
           if (parsed.type === "CONNECTED") return;
-          if (parsed.type === "ACTION_PENDING" && parsed.payload?.turnId) {
-            const content = parsed.payload.nextContent;
-            if (content?.id) {
-              setData((current) => {
-                if (!current || current.turn?.id !== parsed.payload?.turnId)
-                  return current;
-                const currentPromptId =
-                  current.card?.id ?? current.question?.id;
-                const alreadyAdvanced = currentPromptId === String(content.id);
-                if (
-                  !alreadyAdvanced &&
-                  currentPromptId !== parsed.payload?.currentContentId
-                )
-                  return current;
-                const next = {
-                  ...current,
-                  preloaded: current.preloaded.filter(
-                    (item) => item.id !== content.id,
-                  ),
-                };
-                if (typeof content.targetWord === "string") {
-                  next.card = {
-                    id: String(content.id),
-                    targetWord: content.targetWord,
-                    forbiddenWords: Array.isArray(content.forbiddenWords)
-                      ? content.forbiddenWords.map(String)
-                      : [],
-                    category: String(content.category ?? "General"),
-                  };
-                  next.question = null;
-                } else if (typeof content.prompt === "string") {
-                  next.question = {
-                    id: String(content.id),
-                    mode: String(content.mode ?? current.game.mode),
-                    prompt: content.prompt,
-                    choices: Array.isArray(content.choices)
-                      ? content.choices.map(String)
-                      : null,
-                    clues: content.clues,
-                    ...(typeof content.answer === "string"
-                      ? { answer: content.answer }
-                      : {}),
-                  };
-                  next.card = null;
-                }
-                return next;
-              });
-            }
-            return;
-          }
         } catch {
           // Ignore malformed event data and sync anyway.
         }
@@ -393,6 +338,7 @@ export function PlayRoom({
       setBusy(true);
       inFlightPatchesRef.current += 1;
       setError("");
+      let refreshAfterAction = false;
       if (optimisticAdvance && nextPreloaded) {
         setData((current) => {
           if (!current || current.turn?.id !== previousData.turn?.id)
@@ -442,35 +388,10 @@ export function PlayRoom({
         });
         const result = await readJsonSafe<{
           error?: string;
-          sameTurn?: boolean;
-          stalePrompt?: boolean;
-          serverNow?: number;
-          state?: GameData;
         }>(response);
         if (!response.ok)
           throw new Error(result?.error ?? "Turn action failed.");
-        const state = result?.state;
-        if (state) {
-          lastPatchAtRef.current = Date.now();
-          lastSyncAtRef.current = Date.now();
-          consecutiveErrorsRef.current = 0;
-          hasPreloadedRef.current = state.preloaded.length > 0;
-          setClock(Date.now());
-          setClockOffset(state.serverNow - Date.now());
-          setData(state);
-          if (state.turn?.id !== turnIdRef.current) {
-            turnIdRef.current = state.turn?.id ?? null;
-            timeoutSent.current = false;
-          } else if (
-            action === "skip" &&
-            secondsLeft === 0 &&
-            result?.sameTurn
-          ) {
-            window.setTimeout(() => {
-              timeoutSent.current = false;
-            }, 350);
-          }
-        } else if (result?.stalePrompt || !optimisticAdvance) await refresh(true);
+        refreshAfterAction = true;
         setAnswerInput("");
       } catch (cause) {
         setData(previousData);
@@ -491,6 +412,10 @@ export function PlayRoom({
           inFlightPatchesRef.current - 1,
         );
         setBusy(false);
+        if (refreshAfterAction) {
+          lastPatchAtRef.current = Date.now();
+          void refresh(true).catch(() => undefined);
+        }
       }
     },
     [busy, canCallTaboo, clockOffset, data, refresh, roomCode, secondsLeft],
@@ -584,7 +509,15 @@ export function PlayRoom({
         <div className="scoreboard">
           {sortedScores.map((team) => (
             <div className="score-row" key={team.id}>
-              <strong>{team.name}</strong>
+              <div className="score-team-details">
+                <strong>{team.name}</strong>
+                <small>
+                  {data.players
+                    .filter((player) => player.teamId === team.id)
+                    .map((player) => player.name)
+                    .join(", ") || "No players"}
+                </small>
+              </div>
               <b>{team.score}</b>
             </div>
           ))}
