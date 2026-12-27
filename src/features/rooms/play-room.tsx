@@ -329,11 +329,11 @@ export function PlayRoom({
       const filteredPreloaded = data.preloaded.filter(
         (item) => item.id !== currentPromptId,
       );
-      // At the turn deadline the server may rotate to a different phase and
-      // choose that phase's question. Do not briefly show a same-phase prompt
-      // that the authoritative next-turn state will immediately replace.
+      // Near the turn deadline the server may rotate to a different phase and
+      // choose that phase's question. Keep the current prompt until the server
+      // confirms progression so it cannot flash a second question.
       const nextPreloaded =
-        secondsLeft > 1 ? filteredPreloaded[0] : undefined;
+        secondsLeft > 5 ? filteredPreloaded[0] : undefined;
       const nextContentId = nextPreloaded?.id;
       const optimisticAdvance = Boolean(nextPreloaded);
       actionInFlightRef.current = true;

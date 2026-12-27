@@ -55,7 +55,10 @@ function normalizeStringArray(value: unknown): string[] | null {
 function pointsForCorrect(mode: string, elapsedSeconds: number) {
   if (mode === "classic" || mode === "message_taboo") return 1;
   if (mode === "guess_sermon") {
-    const clueNumber = Math.min(4, Math.floor(Math.max(0, elapsedSeconds) / 15) + 1);
+    const clueNumber = Math.min(
+      4,
+      Math.floor(Math.max(0, elapsedSeconds) / 15) + 1,
+    );
     return sermonCluePoints(clueNumber);
   }
   return mode === "scripture_challenge" ? 50 : 20;
@@ -609,10 +612,18 @@ export async function PATCH(request: Request, context: Context) {
         );
         const endsAt = new Date(turn.ends_at).getTime();
         const submittedBeforeDeadline = submittedAt <= endsAt;
+        const scoringAction =
+          input.action === "answer" || input.action === "correct";
+        // A scoring click at the end of a turn can outlast the deadline while
+        // its request is in flight. Preserve its points, but keep timeout-driven
+        // turn progression on the normal deadline.
+        const scoringDeadlineGrace =
+          scoringAction &&
+          submittedAt <= endsAt + 5_000 &&
+          Date.now() <= endsAt + 15_000;
         const latePointSubmission =
           turn.status !== "active" &&
-          (input.action === "answer" || input.action === "correct") &&
-          submittedBeforeDeadline &&
+          scoringDeadlineGrace &&
           Date.now() <= endsAt + 15_000;
         if (turn.status !== "active" && !latePointSubmission) {
           return { ok: true, staleTurn: true };
@@ -635,14 +646,15 @@ export async function PATCH(request: Request, context: Context) {
           actor?.team_id !== turn.team_id;
         if (
           turn.active_player_id !== guest.playerId &&
-          !timedOut &&
+          (!timedOut || scoringDeadlineGrace) &&
           !opponentTabooCall
         )
           return {
             error: "Only the active describer can record this turn.",
             httpStatus: 403,
           };
-        const effectiveAction = timedOut ? "skip" : input.action;
+        const effectiveAction =
+          timedOut && !scoringDeadlineGrace ? "skip" : input.action;
         let answerCorrect = false;
         if (activeMode !== "classic") {
           if (activeMode === "message_taboo") {
@@ -689,7 +701,7 @@ export async function PATCH(request: Request, context: Context) {
         if (effectiveAction === "correct" || answerCorrect) {
           pointsDelta = pointsForCorrect(
             activeMode,
-            (Date.now() - new Date(turn.started_at).getTime()) / 1000,
+            (submittedAt - new Date(turn.started_at).getTime()) / 1000,
           );
           scoreReason = "correct";
         } else if (
@@ -765,8 +777,8 @@ export async function PATCH(request: Request, context: Context) {
               ok: true,
               roomId: game.room_id as string,
               eventName: "TURN_ADVANCED",
-            pointsDelta,
-            teamId: turn.team_id as string,
+              pointsDelta,
+              teamId: turn.team_id as string,
             };
           }
           const roundSettings =
@@ -886,9 +898,7 @@ export async function PATCH(request: Request, context: Context) {
         await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now(),now()+${seconds}*interval '1 second',${nextRoundNumber})`;
         await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
         const eventName =
-            effectiveAction === "correct"
-            ? "ANSWER_ACCEPTED"
-            : "TURN_ADVANCED";
+          effectiveAction === "correct" ? "ANSWER_ACCEPTED" : "TURN_ADVANCED";
         return {
           ok: true,
           finished: false,
@@ -908,12 +918,9 @@ export async function PATCH(request: Request, context: Context) {
     if ("roomId" in result && result.roomId && result.eventName) {
       broadcastRoomEvent(result.roomId, result.eventName);
     }
-    return Response.json(
-      result,
-      {
-        headers: { "Cache-Control": "no-store" },
-      },
-    );
+    return Response.json(result, {
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     console.error("Game action failed", error);
     if (error instanceof z.ZodError)
