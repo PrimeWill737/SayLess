@@ -91,6 +91,8 @@ export function PlayRoom({
   const [hintShown, setHintShown] = useState(false);
   const [cardColorIndex, setCardColorIndex] = useState(0);
   const [servicePaused, setServicePaused] = useState(false);
+  const [actionPaused, setActionPaused] = useState(false);
+  const [pausedSeconds, setPausedSeconds] = useState<number | null>(null);
   const [roomActionBusy, setRoomActionBusy] = useState<
     "leave" | "end_game" | null
   >(null);
@@ -104,6 +106,7 @@ export function PlayRoom({
   const lastSyncAtRef = useRef(0);
   const lastPatchAtRef = useRef(0);
   const consecutiveErrorsRef = useRef(0);
+  const secondsLeftRef = useRef(0);
 
   const refresh = useCallback(
     async (includePreloaded = !hasPreloadedRef.current) => {
@@ -146,6 +149,8 @@ export function PlayRoom({
       hasDataRef.current = true;
       const isNewTurn = next.turn?.id !== turnIdRef.current;
       if (isNewTurn) {
+        setActionPaused(false);
+        setPausedSeconds(null);
         turnIdRef.current = next.turn?.id ?? null;
         timeoutSent.current = false;
         if (next.preloaded.length === 0) {
@@ -219,8 +224,69 @@ export function PlayRoom({
       const message = event as MessageEvent<string>;
       if (message.data) {
         try {
-          const parsed = JSON.parse(message.data) as { type?: string };
+          const parsed = JSON.parse(message.data) as {
+            type?: string;
+            payload?: {
+              turnId?: string;
+              nextContent?: Record<string, unknown> | null;
+            };
+          };
           if (parsed.type === "CONNECTED") return;
+          if (parsed.type === "ACTION_PENDING" && parsed.payload?.turnId) {
+            setActionPaused(true);
+            setPausedSeconds((previous) => previous ?? secondsLeftRef.current);
+            const content = parsed.payload.nextContent;
+            if (content?.id) {
+              setData((current) => {
+                if (!current || current.turn?.id !== parsed.payload?.turnId)
+                  return current;
+                const next = {
+                  ...current,
+                  preloaded: current.preloaded.filter(
+                    (item) => item.id !== content.id,
+                  ),
+                };
+                if (typeof content.targetWord === "string") {
+                  next.card = {
+                    id: String(content.id),
+                    targetWord: content.targetWord,
+                    forbiddenWords: Array.isArray(content.forbiddenWords)
+                      ? content.forbiddenWords.map(String)
+                      : [],
+                    category: String(content.category ?? "General"),
+                  };
+                  next.question = null;
+                } else if (typeof content.prompt === "string") {
+                  next.question = {
+                    id: String(content.id),
+                    mode: String(content.mode ?? current.game.mode),
+                    prompt: content.prompt,
+                    choices: Array.isArray(content.choices)
+                      ? content.choices.map(String)
+                      : null,
+                    clues: content.clues,
+                    ...(typeof content.answer === "string"
+                      ? { answer: content.answer }
+                      : {}),
+                  };
+                  next.card = null;
+                }
+                return next;
+              });
+            }
+            return;
+          }
+          if (
+            [
+              "WORD_ADVANCED",
+              "TURN_ADVANCED",
+              "ANSWER_ACCEPTED",
+              "GAME_ENDED",
+            ].includes(parsed.type ?? "")
+          ) {
+            setActionPaused(false);
+            setPausedSeconds(null);
+          }
         } catch {
           // Ignore malformed event data and sync anyway.
         }
@@ -287,17 +353,20 @@ export function PlayRoom({
     : 0;
   const secondsLeft = data?.turn
     ? Math.max(
-      0,
-      Math.ceil(
-        (new Date(data.turn.endsAt).getTime() -
-          Math.max(
-            clock + clockOffset,
-            new Date(data.turn.startedAt).getTime(),
-          )) /
-        1000,
-      ),
-    )
+        0,
+        Math.ceil(
+          (new Date(data.turn.endsAt).getTime() -
+            Math.max(
+              clock + clockOffset,
+              new Date(data.turn.startedAt).getTime(),
+            )) /
+            1000,
+        ),
+      )
     : 0;
+  secondsLeftRef.current = secondsLeft;
+  const displayedSecondsLeft =
+    actionPaused && pausedSeconds !== null ? pausedSeconds : secondsLeft;
   const currentPlayer = data?.players.find(
     (player) => player.id === data.playerId,
   );
@@ -343,6 +412,7 @@ export function PlayRoom({
             turnId: previousData.turn?.id,
             submittedAt: Math.round(Date.now() + clockOffset),
             nextContentId,
+            nextContent: nextPreloaded ?? undefined,
             idempotencyKey: crypto.randomUUID(),
           }),
         });
@@ -356,6 +426,8 @@ export function PlayRoom({
           throw new Error(result?.error ?? "Turn action failed.");
         const state = result?.state;
         if (state) {
+          setActionPaused(false);
+          setPausedSeconds(null);
           lastPatchAtRef.current = Date.now();
           lastSyncAtRef.current = Date.now();
           consecutiveErrorsRef.current = 0;
@@ -366,7 +438,11 @@ export function PlayRoom({
           if (state.turn?.id !== turnIdRef.current) {
             turnIdRef.current = state.turn?.id ?? null;
             timeoutSent.current = false;
-          } else if (action === "skip" && secondsLeft === 0 && result?.sameTurn) {
+          } else if (
+            action === "skip" &&
+            secondsLeft === 0 &&
+            result?.sameTurn
+          ) {
             window.setTimeout(() => {
               timeoutSent.current = false;
             }, 350);
@@ -374,6 +450,8 @@ export function PlayRoom({
         } else await refresh(true);
         setAnswerInput("");
       } catch (cause) {
+        setActionPaused(false);
+        setPausedSeconds(null);
         setData(previousData);
         const msg =
           cause instanceof Error ? cause.message : "Turn action failed.";
@@ -429,6 +507,7 @@ export function PlayRoom({
   useEffect(() => {
     if (
       !servicePaused &&
+      !actionPaused &&
       countdownLeft === 0 &&
       secondsLeft === 0 &&
       data?.turn &&
@@ -439,7 +518,15 @@ export function PlayRoom({
       timeoutSent.current = true;
       void submit("skip");
     }
-  }, [busy, countdownLeft, data, secondsLeft, servicePaused, submit]);
+  }, [
+    actionPaused,
+    busy,
+    countdownLeft,
+    data,
+    secondsLeft,
+    servicePaused,
+    submit,
+  ]);
 
   if (!data)
     return error ? (
@@ -576,11 +663,13 @@ export function PlayRoom({
           </h1>
         </div>
         <div
-          className={`game-timer ${secondsLeft <= 10 ? "timer-low" : ""}`}
+          className={`game-timer ${displayedSecondsLeft <= 10 ? "timer-low" : ""}`}
           aria-live="off"
         >
-          {secondsLeft}
-          <small>{servicePaused ? "SYNC" : "SEC"}</small>
+          {displayedSecondsLeft}
+          <small>
+            {actionPaused ? "PAUSED" : servicePaused ? "SYNC" : "SEC"}
+          </small>
         </div>
       </div>
       <div className="scoreboard">
@@ -592,18 +681,18 @@ export function PlayRoom({
         ))}
       </div>
       {messageGame &&
-        data.question &&
-        (data.question.mode !== "message_taboo" ||
-          data.turn?.isDescriber ||
-          canCallTaboo) ? (
+      data.question &&
+      (data.question.mode !== "message_taboo" ||
+        data.turn?.isDescriber ||
+        canCallTaboo) ? (
         <div
           className={`active-word-card message-question-card word-card-color-${cardColorIndex}`}
         >
           <small>{data.question.mode.replaceAll("_", " ")}</small>
           <h2>{data.question.prompt}</h2>
           {data.question.mode === "guess_sermon" &&
-            data.turn?.isDescriber &&
-            Array.isArray(data.question.clues) ? (
+          data.turn?.isDescriber &&
+          Array.isArray(data.question.clues) ? (
             <>
               <small>CLUE {data.question.clues.length} OF 4</small>
               <ol className="message-clues">
@@ -614,8 +703,8 @@ export function PlayRoom({
             </>
           ) : null}
           {data.question.choices?.length &&
-            data.turn?.isDescriber &&
-            data.question.mode !== "message_taboo" ? (
+          data.turn?.isDescriber &&
+          data.question.mode !== "message_taboo" ? (
             <fieldset className="answer-choices">
               <legend>Choose your answer</legend>
               {data.question.choices.map((choice) => (
@@ -654,8 +743,8 @@ export function PlayRoom({
               </div>
             )}
           {data.question.mode === "message_taboo" &&
-            (data.turn?.isDescriber || canCallTaboo) &&
-            data.question.answer ? (
+          (data.turn?.isDescriber || canCallTaboo) &&
+          data.question.answer ? (
             <>
               <div className="forbidden-words">
                 <strong>{data.question.answer}</strong>

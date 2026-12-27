@@ -1,7 +1,11 @@
 import "server-only";
 import type postgres from "postgres";
 
-type Listener = (event: { roomId: string; type: string }) => void;
+type Listener = (event: {
+  roomId: string;
+  type: string;
+  payload?: unknown;
+}) => void;
 type Hub = {
   listeners: Map<string, Set<Listener>>;
 };
@@ -25,9 +29,13 @@ export function subscribeToRoom(roomId: string, listener: Listener) {
   };
 }
 
-export function broadcastRoomEvent(roomId: string, type: string) {
+export function broadcastRoomEvent(
+  roomId: string,
+  type: string,
+  payload?: unknown,
+) {
   for (const listener of hub.listeners.get(roomId) ?? []) {
-    listener({ roomId, type });
+    listener({ roomId, type, payload });
   }
 }
 

@@ -21,6 +21,7 @@ const actionSchema = z
     submittedAt: z.number().int().positive().optional(),
     idempotencyKey: z.string().uuid(),
     nextContentId: z.string().uuid().optional(),
+    nextContent: z.record(z.string(), z.unknown()).optional(),
   })
   .superRefine((value, context) => {
     if (value.action === "answer" && !value.answer)
@@ -147,7 +148,8 @@ async function fetchPlayState(
       limit 1
     `;
     if (roomState?.roomStatus === "ended") return { roomEnded: true as const };
-    if (roomState?.memberStatus === "removed") return { removed: true as const };
+    if (roomState?.memberStatus === "removed")
+      return { removed: true as const };
     return { notFound: true as const };
   }
 
@@ -180,13 +182,14 @@ async function fetchPlayState(
     activePlayerName: string;
     teamName: string;
   } | null;
-  const scoreRows = (snapshot.scores as { id: string; name: string; score: number }[]).map(
-    ({ id, name, score }) => ({ id, name, score }),
-  );
-  const players = (snapshot.players as { id: string; name: string; teamId: string }[]).map(
-    ({ id, name, teamId }) => ({ id, name, teamId }),
-  );
-  const directCard = (snapshot.directCard as Record<string, unknown> | null) ?? null;
+  const scoreRows = (
+    snapshot.scores as { id: string; name: string; score: number }[]
+  ).map(({ id, name, score }) => ({ id, name, score }));
+  const players = (
+    snapshot.players as { id: string; name: string; teamId: string }[]
+  ).map(({ id, name, teamId }) => ({ id, name, teamId }));
+  const directCard =
+    (snapshot.directCard as Record<string, unknown> | null) ?? null;
   const fetchedQuestionRow =
     (snapshot.fetchedQuestionRow as {
       id: string;
@@ -276,7 +279,9 @@ async function fetchPlayState(
   // The row lock ensures simultaneous clients all converge on one replacement.
   const questionRow =
     fetchedQuestionRow ||
-    (turn?.roundMode && turn.roundMode !== "classic" && game.status === "playing"
+    (turn?.roundMode &&
+    turn.roundMode !== "classic" &&
+    game.status === "playing"
       ? await sql.begin(async (tx) => {
           const [round] = await tx`
             select id, settings->>'questionId' as "questionId"
@@ -376,7 +381,10 @@ async function fetchPlayState(
             )
           : normalizedClues,
       ...(showTabooToPlayer
-        ? { forbiddenWords: normalizedChoices ?? [], answer: questionRow.answer }
+        ? {
+            forbiddenWords: normalizedChoices ?? [],
+            answer: questionRow.answer,
+          }
         : {}),
       ...(game.status === "results"
         ? { answer: questionRow.answer, explanation: questionRow.explanation }
@@ -552,168 +560,193 @@ export async function PATCH(request: Request, context: Context) {
     if (!code)
       return Response.json({ error: "Room not found." }, { status: 404 });
     const input = actionSchema.parse(await request.json());
+    // Fan out the pause and next prompt before answer validation/scoring starts.
+    // Clients use this event to keep the room visually in lockstep while the
+    // durable transaction below is still running.
+    if (["answer", "skip", "correct", "forbidden"].includes(input.action)) {
+      const [room] = await withDbRetry(
+        () => sql!`select r.id from public.rooms r
+          join public.room_members m on m.room_id=r.id and m.player_id=${guest.playerId} and m.status='active'
+          where r.code=${code} and r.expires_at>now()`,
+      );
+      if (room) {
+        broadcastRoomEvent(room.id, "ACTION_PENDING", {
+          turnId: input.turnId,
+          action: input.action,
+          nextContentId: input.nextContentId ?? null,
+          nextContent: input.nextContent ?? null,
+        });
+      }
+    }
     const result = await withDbRetry(() =>
       sql!.begin(async (tx) => {
-      const [game] =
-        await tx`select g.id,g.room_id,g.mode,g.current_round,g.settings from public.games g join public.rooms r on r.id=g.room_id join public.room_members m on m.room_id=r.id and m.player_id=${guest.playerId} and m.status='active' where r.code=${code} and g.status='playing' order by g.created_at desc limit 1 for update of g`;
-      if (!game)
-        return { error: "This game is no longer active.", httpStatus: 409 };
-      const [prior] =
-        await tx`select id from public.game_events where game_id=${game.id} and idempotency_key=${input.idempotencyKey}`;
-      if (prior) return { ok: true, duplicate: true };
-      const [turn] =
-        await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,t.status,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and (t.id=${input.turnId ?? null}::uuid or (${input.turnId ?? null}::uuid is null and t.status='active')) order by t.turn_order desc limit 1 for update of t`;
-      if (!turn) return { error: "There is no active turn.", httpStatus: 409 };
-      if (input.turnId && input.turnId !== turn.id) {
-        return { ok: true, staleTurn: true };
-      }
-      if (input.action === "resume_pause") {
-        const pauseMs = Math.min(120_000, Math.max(500, input.pauseMs ?? 1000));
-        await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},'resume_pause',${JSON.stringify({ pauseMs })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing`;
-        await tx`update public.turns set ends_at = ends_at + (${pauseMs} * interval '1 millisecond') where id=${turn.id}`;
-        await notifyRoom(tx, game.room_id, "TIMER_RESUMED");
-        return {
-          ok: true,
-          finished: false,
-          sameTurn: true,
-          roomId: game.room_id as string,
-          eventName: "TIMER_RESUMED",
-        };
-      }
-      const submittedAt = Math.min(input.submittedAt ?? Date.now(), Date.now() + 1000);
-      const endsAt = new Date(turn.ends_at).getTime();
-      const submittedBeforeDeadline = submittedAt <= endsAt;
-      const latePointSubmission =
-        turn.status !== "active" &&
-        (input.action === "answer" || input.action === "correct") &&
-        submittedBeforeDeadline &&
-        Date.now() <= endsAt + 15_000;
-      if (turn.status !== "active" && !latePointSubmission) {
-        return { ok: true, staleTurn: true };
-      }
-      const timedOut = !submittedBeforeDeadline;
-      const activeMode =
-        game.mode === "sermon_battles" ? turn.round_mode : game.mode;
-      const [actor] =
-        await tx`select team_id from public.room_members where room_id=${game.room_id} and player_id=${guest.playerId} and status='active'`;
-      const opponentTabooCall =
-        input.action === "forbidden" &&
-        (activeMode === "classic" || activeMode === "message_taboo") &&
-        actor?.team_id !== turn.team_id;
-      if (
-        turn.active_player_id !== guest.playerId &&
-        !timedOut &&
-        !opponentTabooCall
-      )
-        return {
-          error: "Only the active describer can record this turn.",
-          httpStatus: 403,
-        };
-      const effectiveAction = timedOut ? "skip" : input.action;
-      let answerCorrect = false;
-      if (activeMode !== "classic") {
-        if (activeMode === "message_taboo") {
-          if (!["correct", "skip", "forbidden"].includes(effectiveAction))
-            return {
-              error: "Use the team controls for Message Taboo.",
-              httpStatus: 400,
-            };
-          answerCorrect = effectiveAction === "correct";
-        } else if (
-          effectiveAction === "correct" ||
-          effectiveAction === "forbidden"
+        const [game] =
+          await tx`select g.id,g.room_id,g.mode,g.current_round,g.settings from public.games g join public.rooms r on r.id=g.room_id join public.room_members m on m.room_id=r.id and m.player_id=${guest.playerId} and m.status='active' where r.code=${code} and g.status='playing' order by g.created_at desc limit 1 for update of g`;
+        if (!game)
+          return { error: "This game is no longer active.", httpStatus: 409 };
+        const [prior] =
+          await tx`select id from public.game_events where game_id=${game.id} and idempotency_key=${input.idempotencyKey}`;
+        if (prior) return { ok: true, duplicate: true };
+        const [turn] =
+          await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,t.status,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and (t.id=${input.turnId ?? null}::uuid or (${input.turnId ?? null}::uuid is null and t.status='active')) order by t.turn_order desc limit 1 for update of t`;
+        if (!turn)
+          return { error: "There is no active turn.", httpStatus: 409 };
+        if (input.turnId && input.turnId !== turn.id) {
+          return { ok: true, staleTurn: true };
+        }
+        if (input.action === "resume_pause") {
+          const pauseMs = Math.min(
+            120_000,
+            Math.max(500, input.pauseMs ?? 1000),
+          );
+          await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},'resume_pause',${JSON.stringify({ pauseMs })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing`;
+          await tx`update public.turns set ends_at = ends_at + (${pauseMs} * interval '1 millisecond') where id=${turn.id}`;
+          await notifyRoom(tx, game.room_id, "TIMER_RESUMED");
+          return {
+            ok: true,
+            finished: false,
+            sameTurn: true,
+            roomId: game.room_id as string,
+            eventName: "TIMER_RESUMED",
+          };
+        }
+        const submittedAt = Math.min(
+          input.submittedAt ?? Date.now(),
+          Date.now() + 1000,
+        );
+        const endsAt = new Date(turn.ends_at).getTime();
+        const submittedBeforeDeadline = submittedAt <= endsAt;
+        const latePointSubmission =
+          turn.status !== "active" &&
+          (input.action === "answer" || input.action === "correct") &&
+          submittedBeforeDeadline &&
+          Date.now() <= endsAt + 15_000;
+        if (turn.status !== "active" && !latePointSubmission) {
+          return { ok: true, staleTurn: true };
+        }
+        const timedOut = !submittedBeforeDeadline;
+        const activeMode =
+          game.mode === "sermon_battles" ? turn.round_mode : game.mode;
+        const [actor] =
+          await tx`select team_id from public.room_members where room_id=${game.room_id} and player_id=${guest.playerId} and status='active'`;
+        const opponentTabooCall =
+          input.action === "forbidden" &&
+          (activeMode === "classic" || activeMode === "message_taboo") &&
+          actor?.team_id !== turn.team_id;
+        if (
+          turn.active_player_id !== guest.playerId &&
+          !timedOut &&
+          !opponentTabooCall
         )
           return {
-            error: "Submit an answer or skip this question.",
+            error: "Only the active describer can record this turn.",
+            httpStatus: 403,
+          };
+        const effectiveAction = timedOut ? "skip" : input.action;
+        let answerCorrect = false;
+        if (activeMode !== "classic") {
+          if (activeMode === "message_taboo") {
+            if (!["correct", "skip", "forbidden"].includes(effectiveAction))
+              return {
+                error: "Use the team controls for Message Taboo.",
+                httpStatus: 400,
+              };
+            answerCorrect = effectiveAction === "correct";
+          } else if (
+            effectiveAction === "correct" ||
+            effectiveAction === "forbidden"
+          )
+            return {
+              error: "Submit an answer or skip this question.",
+              httpStatus: 400,
+            };
+          if (effectiveAction === "answer") {
+            const [question] =
+              await tx`select canonical_answer,accepted_answers from public.message_questions where id=${turn.question_id} and mode=${activeMode} and active=true and review_status='published'`;
+            if (!question)
+              return {
+                error: "This question is no longer available.",
+                httpStatus: 409,
+              };
+            answerCorrect = matchesAcceptedAnswer(input.answer ?? "", [
+              question.canonical_answer,
+              ...question.accepted_answers,
+            ]);
+          }
+        } else if (effectiveAction === "answer")
+          return {
+            error: "Typed answers are not used in TABOO.",
             httpStatus: 400,
           };
-        if (effectiveAction === "answer") {
-          const [question] =
-            await tx`select canonical_answer,accepted_answers from public.message_questions where id=${turn.question_id} and mode=${activeMode} and active=true and review_status='published'`;
-          if (!question)
-            return {
-              error: "This question is no longer available.",
-              httpStatus: 409,
-            };
-          answerCorrect = matchesAcceptedAnswer(input.answer ?? "", [
-            question.canonical_answer,
-            ...question.accepted_answers,
-          ]);
+        const eventType =
+          effectiveAction === "answer"
+            ? answerCorrect
+              ? "correct"
+              : "incorrect"
+            : effectiveAction;
+        const [event] =
+          await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},${eventType},${JSON.stringify({ cardId: turn.card_id, questionId: turn.question_id, timedOut, answerCorrect })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing returning id`;
+        if (!event) return { ok: true, duplicate: true };
+        let pointsDelta = 0;
+        if (effectiveAction === "correct" || answerCorrect) {
+          const clueNumber = Math.min(
+            4,
+            Math.floor(
+              Math.max(
+                0,
+                (Date.now() - new Date(turn.started_at).getTime()) / 1000,
+              ) / 15,
+            ) + 1,
+          );
+          const points =
+            activeMode === "classic" || activeMode === "message_taboo"
+              ? 1
+              : activeMode === "guess_sermon"
+                ? sermonCluePoints(clueNumber)
+                : activeMode === "scripture_challenge"
+                  ? 50
+                  : activeMode === "complete_quote"
+                    ? 20
+                    : 20;
+          pointsDelta = points;
+          await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${points},'correct',${event.id})`;
+        } else if (
+          effectiveAction === "forbidden" &&
+          (activeMode === "classic" || activeMode === "message_taboo")
+        ) {
+          pointsDelta = -1;
+          await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},-1,'forbidden',${event.id})`;
+          if (opponentTabooCall) {
+            await notifyRoom(tx, game.room_id, "TABOO_CALLED");
+          }
         }
-      } else if (effectiveAction === "answer")
-        return {
-          error: "Typed answers are not used in TABOO.",
-          httpStatus: 400,
-        };
-      const eventType =
-        effectiveAction === "answer"
-          ? answerCorrect
-            ? "correct"
-            : "incorrect"
-          : effectiveAction;
-      const [event] =
-        await tx`insert into public.game_events (game_id,round_id,actor_player_id,event_type,payload,idempotency_key) values (${game.id},${turn.round_id},${guest.playerId},${eventType},${JSON.stringify({ cardId: turn.card_id, questionId: turn.question_id, timedOut, answerCorrect })}::jsonb,${input.idempotencyKey}) on conflict (game_id,idempotency_key) do nothing returning id`;
-      if (!event) return { ok: true, duplicate: true };
-      let pointsDelta = 0;
-      if (effectiveAction === "correct" || answerCorrect) {
-        const clueNumber = Math.min(
-          4,
-          Math.floor(
-            Math.max(
-              0,
-              (Date.now() - new Date(turn.started_at).getTime()) / 1000,
-            ) / 15,
-          ) + 1,
-        );
-        const points =
-          activeMode === "classic" || activeMode === "message_taboo"
-            ? 1
-            : activeMode === "guess_sermon"
-              ? sermonCluePoints(clueNumber)
-              : activeMode === "scripture_challenge"
-                ? 50
-                : activeMode === "complete_quote"
-                  ? 20
-                  : 20;
-        pointsDelta = points;
-        await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},${points},'correct',${event.id})`;
-      } else if (
-        effectiveAction === "forbidden" &&
-        (activeMode === "classic" || activeMode === "message_taboo")
-      ) {
-        pointsDelta = -1;
-        await tx`insert into public.score_ledger (game_id,team_id,player_id,points_delta,reason,source_event_id) values (${game.id},${turn.team_id},${guest.playerId},-1,'forbidden',${event.id})`;
-        if (opponentTabooCall) {
-          await notifyRoom(tx, game.room_id, "TABOO_CALLED");
+
+        if (latePointSubmission) {
+          await notifyRoom(tx, game.room_id, "ANSWER_ACCEPTED");
+          return {
+            ok: true,
+            finished: false,
+            latePointSubmission: true,
+            pointsDelta,
+            teamId: turn.team_id as string,
+            roomId: game.room_id as string,
+            eventName: "ANSWER_ACCEPTED",
+          };
         }
-      }
 
-      if (latePointSubmission) {
-        await notifyRoom(tx, game.room_id, "ANSWER_ACCEPTED");
-        return {
-          ok: true,
-          finished: false,
-          latePointSubmission: true,
-          pointsDelta,
-          teamId: turn.team_id as string,
-          roomId: game.room_id as string,
-          eventName: "ANSWER_ACCEPTED",
-        };
-      }
-
-      const settings =
-        typeof game.settings === "string"
-          ? JSON.parse(game.settings)
-          : game.settings;
-      if (!timedOut) {
-        let nextContent: { id: string } | undefined;
-        if (input.nextContentId) {
-          [nextContent] =
-            activeMode === "classic"
-              ? await tx`select id from public.taboo_cards where id=${input.nextContentId} and status='published'`
-              : await tx`select id from public.message_questions where id=${input.nextContentId} and mode=${activeMode} and active=true and review_status='published'`;
-        } else if (activeMode === "classic") {
-          [nextContent] = await tx`
+        const settings =
+          typeof game.settings === "string"
+            ? JSON.parse(game.settings)
+            : game.settings;
+        if (!timedOut) {
+          let nextContent: { id: string } | undefined;
+          if (input.nextContentId) {
+            [nextContent] =
+              activeMode === "classic"
+                ? await tx`select id from public.taboo_cards where id=${input.nextContentId} and status='published'`
+                : await tx`select id from public.message_questions where id=${input.nextContentId} and mode=${activeMode} and active=true and review_status='published'`;
+          } else if (activeMode === "classic") {
+            [nextContent] = await tx`
             select id from public.taboo_cards
             where status='published'
               and id not in (
@@ -723,12 +756,12 @@ export async function PATCH(request: Request, context: Context) {
               )
             order by random() limit 1
           `;
-          if (!nextContent) {
-            [nextContent] =
-              await tx`select id from public.taboo_cards where status='published' order by random() limit 1`;
-          }
-        } else {
-          [nextContent] = await tx`
+            if (!nextContent) {
+              [nextContent] =
+                await tx`select id from public.taboo_cards where status='published' order by random() limit 1`;
+            }
+          } else {
+            [nextContent] = await tx`
             select id from public.message_questions
             where mode=${activeMode} and active=true and review_status='published'
               and id not in (
@@ -738,86 +771,86 @@ export async function PATCH(request: Request, context: Context) {
               )
             order by random() limit 1
           `;
-          if (!nextContent) {
-            [nextContent] =
-              await tx`select id from public.message_questions where mode=${activeMode} and active=true and review_status='published' order by random() limit 1`;
+            if (!nextContent) {
+              [nextContent] =
+                await tx`select id from public.message_questions where mode=${activeMode} and active=true and review_status='published' order by random() limit 1`;
+            }
           }
-        }
-        if (!nextContent) {
-          await notifyRoom(tx, game.room_id, "TURN_ADVANCED");
+          if (!nextContent) {
+            await notifyRoom(tx, game.room_id, "TURN_ADVANCED");
+            return {
+              ok: true,
+              roomId: game.room_id as string,
+              eventName: "TURN_ADVANCED",
+            };
+          }
+          const roundSettings =
+            activeMode === "classic"
+              ? { cardId: nextContent.id }
+              : { questionId: nextContent.id };
+          await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
+          await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
           return {
             ok: true,
+            finished: false,
+            sameTurn: true,
+            pointsDelta,
+            teamId: turn.team_id as string,
             roomId: game.room_id as string,
-            eventName: "TURN_ADVANCED",
+            eventName: "WORD_ADVANCED",
           };
         }
-        const roundSettings =
-          activeMode === "classic"
-            ? { cardId: nextContent.id }
-            : { questionId: nextContent.id };
-        await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
-        await notifyRoom(tx, game.room_id, "WORD_ADVANCED");
-        return {
-          ok: true,
-          finished: false,
-          sameTurn: true,
-          pointsDelta,
-          teamId: turn.team_id as string,
-          roomId: game.room_id as string,
-          eventName: "WORD_ADVANCED",
-        };
-      }
 
-      await tx`update public.turns set status='ended' where id=${turn.id}`;
-      await tx`update public.rounds set status='ended',ended_at=now() where id=${turn.round_id}`;
-      const [scores] =
-        await tx`select coalesce(max(team_score),0)::int as max_score from (select coalesce(sum(points_delta),0) as team_score from public.score_ledger where game_id=${game.id} group by team_id) totals`;
-      const [members] =
-        await tx`select count(*)::int as count from public.room_members where room_id=${game.room_id} and status='active'`;
-      const targetScore = Number(settings?.targetScore) || 10;
-      const maxRounds =
-        Number(settings?.maxRounds) ||
-        computeTotalTurns(members.count, Number(settings?.totalTurns ?? 0));
-      if (
-        (game.mode === "classic" &&
-          Number(scores.max_score) >= targetScore) ||
-        game.current_round >= maxRounds
-      ) {
-        const [winner] =
-          await tx`select case when count(*) filter (where score = top_score) = 1 then (array_agg(team_id order by score desc))[1] else null end as team_id from (select tm.id as team_id,coalesce(sum(sl.points_delta),0) as score,max(coalesce(sum(sl.points_delta),0)) over () as top_score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.room_id} group by tm.id) ranked`;
-        await tx`update public.games set status='results',ended_at=now(),winner_team_id=${winner?.team_id ?? null} where id=${game.id}`;
-        await tx`update public.rooms set status='results' where id=${game.room_id}`;
-        await notifyRoom(tx, game.room_id, "GAME_ENDED");
-        return {
-          ok: true,
-          finished: true,
-          roomId: game.room_id as string,
-          eventName: "GAME_ENDED",
-        };
-      }
-      const opposingPlayers = await tx<{ id: string; teamId: string }[]>`
+        await tx`update public.turns set status='ended' where id=${turn.id}`;
+        await tx`update public.rounds set status='ended',ended_at=now() where id=${turn.round_id}`;
+        const [scores] =
+          await tx`select coalesce(max(team_score),0)::int as max_score from (select coalesce(sum(points_delta),0) as team_score from public.score_ledger where game_id=${game.id} group by team_id) totals`;
+        const [members] =
+          await tx`select count(*)::int as count from public.room_members where room_id=${game.room_id} and status='active'`;
+        const targetScore = Number(settings?.targetScore) || 10;
+        const maxRounds =
+          Number(settings?.maxRounds) ||
+          computeTotalTurns(members.count, Number(settings?.totalTurns ?? 0));
+        if (
+          (game.mode === "classic" &&
+            Number(scores.max_score) >= targetScore) ||
+          game.current_round >= maxRounds
+        ) {
+          const [winner] =
+            await tx`select case when count(*) filter (where score = top_score) = 1 then (array_agg(team_id order by score desc))[1] else null end as team_id from (select tm.id as team_id,coalesce(sum(sl.points_delta),0) as score,max(coalesce(sum(sl.points_delta),0)) over () as top_score from public.teams tm left join public.score_ledger sl on sl.team_id=tm.id and sl.game_id=${game.id} where tm.room_id=${game.room_id} group by tm.id) ranked`;
+          await tx`update public.games set status='results',ended_at=now(),winner_team_id=${winner?.team_id ?? null} where id=${game.id}`;
+          await tx`update public.rooms set status='results' where id=${game.room_id}`;
+          await notifyRoom(tx, game.room_id, "GAME_ENDED");
+          return {
+            ok: true,
+            finished: true,
+            roomId: game.room_id as string,
+            eventName: "GAME_ENDED",
+          };
+        }
+        const opposingPlayers = await tx<{ id: string; teamId: string }[]>`
         select p.player_id as id, p.team_id as "teamId"
         from public.room_members p
         where p.room_id = ${game.room_id} and p.status = 'active' and p.team_id <> ${turn.team_id}
         order by p.joined_at
       `;
-      const nextPlayer =
-        opposingPlayers.length > 0
-          ? opposingPlayers[
-              pickNextTurnPlayerIndex(
-                Number(game.current_round),
-                opposingPlayers.length,
-              )
-            ]
-          : undefined;
-      const nextRoundNumber = Number(game.current_round) + 1;
-      const nextMode =
-        game.mode === "sermon_battles"
-          ? MESSAGE_MODES[(nextRoundNumber - 1) % MESSAGE_MODES.length]
-          : activeMode;
-      let [nextContent] =
-        nextMode === "classic"
-          ? await tx`
+        const nextPlayer =
+          opposingPlayers.length > 0
+            ? opposingPlayers[
+                pickNextTurnPlayerIndex(
+                  Number(game.current_round),
+                  opposingPlayers.length,
+                )
+              ]
+            : undefined;
+        const nextRoundNumber = Number(game.current_round) + 1;
+        const nextMode =
+          game.mode === "sermon_battles"
+            ? MESSAGE_MODES[(nextRoundNumber - 1) % MESSAGE_MODES.length]
+            : activeMode;
+        let [nextContent] =
+          nextMode === "classic"
+            ? await tx`
               select id from public.taboo_cards
               where status='published'
                 and id not in (
@@ -827,7 +860,7 @@ export async function PATCH(request: Request, context: Context) {
                 )
               order by random() limit 1
             `
-          : await tx`
+            : await tx`
               select id from public.message_questions
               where mode=${nextMode} and active=true and review_status='published'
                 and id not in (
@@ -837,48 +870,49 @@ export async function PATCH(request: Request, context: Context) {
                 )
               order by random() limit 1
             `;
-      if (!nextContent) {
-        [nextContent] =
+        if (!nextContent) {
+          [nextContent] =
+            nextMode === "classic"
+              ? await tx`select id from public.taboo_cards where status='published' order by random() limit 1`
+              : await tx`select id from public.message_questions where mode=${nextMode} and active=true and review_status='published' order by random() limit 1`;
+        }
+        if (!nextPlayer || !nextContent) {
+          await tx`update public.games set status='results',ended_at=now() where id=${game.id}`;
+          await tx`update public.rooms set status='results' where id=${game.room_id}`;
+          await notifyRoom(tx, game.room_id, "GAME_ENDED");
+          return {
+            ok: true,
+            finished: true,
+            roomId: game.room_id as string,
+            eventName: "GAME_ENDED",
+          };
+        }
+        const seconds = Math.max(
+          30,
+          Math.min(180, Number(settings?.turnSeconds) || 60),
+        );
+        const roundSettings =
           nextMode === "classic"
-            ? await tx`select id from public.taboo_cards where status='published' order by random() limit 1`
-            : await tx`select id from public.message_questions where mode=${nextMode} and active=true and review_status='published' order by random() limit 1`;
-      }
-      if (!nextPlayer || !nextContent) {
-        await tx`update public.games set status='results',ended_at=now() where id=${game.id}`;
-        await tx`update public.rooms set status='results' where id=${game.room_id}`;
-        await notifyRoom(tx, game.room_id, "GAME_ENDED");
+            ? { cardId: nextContent.id }
+            : { questionId: nextContent.id };
+        const [round] =
+          await tx`insert into public.rounds (game_id,round_number,mode,status,started_at,settings) values (${game.id},${nextRoundNumber},${nextMode},'active',now(),${JSON.stringify(roundSettings)}::jsonb) returning id`;
+        await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now()+interval '2 seconds',now()+(${seconds}+2)*interval '1 second',${nextRoundNumber})`;
+        await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
+        const eventName =
+          effectiveAction === "correct" || answerCorrect
+            ? "ANSWER_ACCEPTED"
+            : "TURN_ADVANCED";
+        await notifyRoom(tx, game.room_id, eventName);
         return {
           ok: true,
-          finished: true,
+          finished: false,
+          timedOut,
           roomId: game.room_id as string,
-          eventName: "GAME_ENDED",
+          eventName,
         };
-      }
-      const seconds = Math.max(
-        30,
-        Math.min(180, Number(settings?.turnSeconds) || 60),
-      );
-      const roundSettings =
-        nextMode === "classic"
-          ? { cardId: nextContent.id }
-          : { questionId: nextContent.id };
-      const [round] =
-        await tx`insert into public.rounds (game_id,round_number,mode,status,started_at,settings) values (${game.id},${nextRoundNumber},${nextMode},'active',now(),${JSON.stringify(roundSettings)}::jsonb) returning id`;
-        await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now()+interval '2 seconds',now()+(${seconds}+2)*interval '1 second',${nextRoundNumber})`;
-      await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
-      const eventName =
-        effectiveAction === "correct" || answerCorrect
-          ? "ANSWER_ACCEPTED"
-          : "TURN_ADVANCED";
-      await notifyRoom(tx, game.room_id, eventName);
-      return {
-        ok: true,
-        finished: false,
-        timedOut,
-        roomId: game.room_id as string,
-        eventName,
-      };
-    }));
+      }),
+    );
     if ("error" in result)
       return Response.json(
         { error: result.error },
@@ -887,9 +921,7 @@ export async function PATCH(request: Request, context: Context) {
     if ("roomId" in result && result.roomId && result.eventName) {
       broadcastRoomEvent(result.roomId, result.eventName);
     }
-    let state:
-      | Awaited<ReturnType<typeof fetchPlayState>>
-      | undefined;
+    let state: Awaited<ReturnType<typeof fetchPlayState>> | undefined;
     try {
       state = await withDbRetry(() => fetchPlayState(code, guest.playerId));
     } catch (stateError) {
@@ -908,7 +940,7 @@ export async function PATCH(request: Request, context: Context) {
           : { state: state.payload }),
       },
       {
-      headers: { "Cache-Control": "no-store" },
+        headers: { "Cache-Control": "no-store" },
       },
     );
   } catch (error) {
