@@ -91,8 +91,6 @@ export function PlayRoom({
   const [hintShown, setHintShown] = useState(false);
   const [cardColorIndex, setCardColorIndex] = useState(0);
   const [servicePaused, setServicePaused] = useState(false);
-  const [actionPaused, setActionPaused] = useState(false);
-  const [pausedSeconds, setPausedSeconds] = useState<number | null>(null);
   const [roomActionBusy, setRoomActionBusy] = useState<
     "leave" | "end_game" | null
   >(null);
@@ -106,7 +104,6 @@ export function PlayRoom({
   const lastSyncAtRef = useRef(0);
   const lastPatchAtRef = useRef(0);
   const consecutiveErrorsRef = useRef(0);
-  const secondsLeftRef = useRef(0);
 
   const refresh = useCallback(
     async (includePreloaded = !hasPreloadedRef.current) => {
@@ -149,8 +146,6 @@ export function PlayRoom({
       hasDataRef.current = true;
       const isNewTurn = next.turn?.id !== turnIdRef.current;
       if (isNewTurn) {
-        setActionPaused(false);
-        setPausedSeconds(null);
         turnIdRef.current = next.turn?.id ?? null;
         timeoutSent.current = false;
         if (next.preloaded.length === 0) {
@@ -233,8 +228,6 @@ export function PlayRoom({
           };
           if (parsed.type === "CONNECTED") return;
           if (parsed.type === "ACTION_PENDING" && parsed.payload?.turnId) {
-            setActionPaused(true);
-            setPausedSeconds((previous) => previous ?? secondsLeftRef.current);
             const content = parsed.payload.nextContent;
             if (content?.id) {
               setData((current) => {
@@ -276,17 +269,6 @@ export function PlayRoom({
             }
             return;
           }
-          if (
-            [
-              "WORD_ADVANCED",
-              "TURN_ADVANCED",
-              "ANSWER_ACCEPTED",
-              "GAME_ENDED",
-            ].includes(parsed.type ?? "")
-          ) {
-            setActionPaused(false);
-            setPausedSeconds(null);
-          }
         } catch {
           // Ignore malformed event data and sync anyway.
         }
@@ -318,8 +300,7 @@ export function PlayRoom({
   useEffect(() => {
     if (
       data?.turn?.isDescriber &&
-      data.preloaded.length === 0 &&
-      !hasPreloadedRef.current &&
+      data.preloaded.length <= 5 &&
       inFlightPatchesRef.current === 0
     ) {
       void refresh(true);
@@ -364,9 +345,6 @@ export function PlayRoom({
         ),
       )
     : 0;
-  secondsLeftRef.current = secondsLeft;
-  const displayedSecondsLeft =
-    actionPaused && pausedSeconds !== null ? pausedSeconds : secondsLeft;
   const currentPlayer = data?.players.find(
     (player) => player.id === data.playerId,
   );
@@ -398,10 +376,44 @@ export function PlayRoom({
       );
       const nextPreloaded = filteredPreloaded[0];
       const nextContentId = nextPreloaded?.id;
+      const optimisticAdvance =
+        (action === "skip" || action === "answer") && Boolean(nextPreloaded);
       setBusy(true);
       inFlightPatchesRef.current += 1;
       setPendingAction(action);
       setError("");
+      if (optimisticAdvance && nextPreloaded) {
+        setData((current) => {
+          if (!current || current.turn?.id !== previousData.turn?.id)
+            return current;
+          const next = {
+            ...current,
+            preloaded: filteredPreloaded.slice(1),
+          };
+          if (typeof nextPreloaded.targetWord === "string") {
+            next.card = {
+              id: nextPreloaded.id,
+              targetWord: nextPreloaded.targetWord,
+              forbiddenWords: nextPreloaded.forbiddenWords ?? [],
+              category: nextPreloaded.category ?? "General",
+            };
+            next.question = null;
+          } else if (typeof nextPreloaded.prompt === "string") {
+            next.question = {
+              id: nextPreloaded.id,
+              mode: nextPreloaded.mode ?? current.game.mode,
+              prompt: nextPreloaded.prompt,
+              choices: nextPreloaded.choices ?? null,
+              clues: nextPreloaded.clues,
+              ...(typeof nextPreloaded.answer === "string"
+                ? { answer: nextPreloaded.answer }
+                : {}),
+            };
+            next.card = null;
+          }
+          return next;
+        });
+      }
       try {
         const response = await fetch(`/api/rooms/${roomCode}/play`, {
           method: "PATCH",
@@ -426,8 +438,6 @@ export function PlayRoom({
           throw new Error(result?.error ?? "Turn action failed.");
         const state = result?.state;
         if (state) {
-          setActionPaused(false);
-          setPausedSeconds(null);
           lastPatchAtRef.current = Date.now();
           lastSyncAtRef.current = Date.now();
           consecutiveErrorsRef.current = 0;
@@ -447,11 +457,9 @@ export function PlayRoom({
               timeoutSent.current = false;
             }, 350);
           }
-        } else await refresh(true);
+        } else if (!optimisticAdvance) await refresh(true);
         setAnswerInput("");
       } catch (cause) {
-        setActionPaused(false);
-        setPausedSeconds(null);
         setData(previousData);
         const msg =
           cause instanceof Error ? cause.message : "Turn action failed.";
@@ -507,7 +515,6 @@ export function PlayRoom({
   useEffect(() => {
     if (
       !servicePaused &&
-      !actionPaused &&
       countdownLeft === 0 &&
       secondsLeft === 0 &&
       data?.turn &&
@@ -518,15 +525,7 @@ export function PlayRoom({
       timeoutSent.current = true;
       void submit("skip");
     }
-  }, [
-    actionPaused,
-    busy,
-    countdownLeft,
-    data,
-    secondsLeft,
-    servicePaused,
-    submit,
-  ]);
+  }, [busy, countdownLeft, data, secondsLeft, servicePaused, submit]);
 
   if (!data)
     return error ? (
@@ -663,13 +662,11 @@ export function PlayRoom({
           </h1>
         </div>
         <div
-          className={`game-timer ${displayedSecondsLeft <= 10 ? "timer-low" : ""}`}
+          className={`game-timer ${secondsLeft <= 10 ? "timer-low" : ""}`}
           aria-live="off"
         >
-          {displayedSecondsLeft}
-          <small>
-            {actionPaused ? "PAUSED" : servicePaused ? "SYNC" : "SEC"}
-          </small>
+          {secondsLeft}
+          <small>{servicePaused ? "SYNC" : "SEC"}</small>
         </div>
       </div>
       <div className="scoreboard">

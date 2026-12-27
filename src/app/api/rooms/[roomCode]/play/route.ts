@@ -923,7 +923,11 @@ export async function PATCH(request: Request, context: Context) {
     }
     let state: Awaited<ReturnType<typeof fetchPlayState>> | undefined;
     try {
-      state = await withDbRetry(() => fetchPlayState(code, guest.playerId));
+      // Skip has no score payload to return. Let the room event reconcile
+      // clients and avoid a second full snapshot query on the hot path.
+      if (input.action !== "skip") {
+        state = await withDbRetry(() => fetchPlayState(code, guest.playerId));
+      }
     } catch (stateError) {
       // The action already committed. Do not report a failed action just
       // because the follow-up snapshot read needs the client's next poll.
