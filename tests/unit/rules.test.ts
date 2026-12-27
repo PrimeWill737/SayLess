@@ -22,6 +22,50 @@ import {
   validateImportedItem,
 } from "../../src/features/message/ingestion";
 import { validateDatabaseUrl } from "../../src/lib/db/connection-policy";
+import {
+  advanceDeckIndex,
+  createTurnDeck,
+  getDeckCard,
+  getNextDeckCard,
+} from "../../src/features/game-engine/turn-deck";
+
+describe("persistent turn deck", () => {
+  it("keeps the turn's loaded order and advances by one card per action", () => {
+    const deck = createTurnDeck({ id: "card-1", word: "sun" }, [
+      { id: "card-2", word: "moon" },
+      { id: "card-3", word: "star" },
+    ]);
+    expect(getDeckCard(deck, 0)?.id).toBe("card-1");
+    expect(getNextDeckCard(deck, 0)?.id).toBe("card-2");
+    expect(getNextDeckCard(deck, 1)?.id).toBe("card-3");
+    expect(deck.map((card) => card.id)).toEqual(["card-1", "card-2", "card-3"]);
+  });
+
+  it("does not create or select another card during timer-only renders", () => {
+    const initial = [{ id: "card-1" }, { id: "card-2" }];
+    const deck = createTurnDeck(initial[0], initial.slice(1));
+    for (let tick = 0; tick < 20; tick += 1) {
+      expect(getDeckCard(deck, 0)?.id).toBe("card-1");
+      expect(getNextDeckCard(deck, 0)?.id).toBe("card-2");
+    }
+    expect(deck).toHaveLength(2);
+  });
+
+  it("keeps cards unique when the loaded queue has no duplicates", () => {
+    const deck = createTurnDeck({ id: "card-1" }, [
+      { id: "card-2" },
+      { id: "card-3" },
+    ]);
+    expect(new Set(deck.map((card) => card.id)).size).toBe(deck.length);
+  });
+
+  it("advances once only when the server's current card matches the display", () => {
+    const deck = [{ id: "card-1" }, { id: "card-2" }, { id: "card-3" }];
+    expect(advanceDeckIndex(deck, 0, "card-1")).toBe(1);
+    expect(advanceDeckIndex(deck, 1, "card-1")).toBeNull();
+    expect(advanceDeckIndex(deck, 2, "card-3")).toBeNull();
+  });
+});
 
 describe("room rules", () => {
   it("creates a non-ambiguous six-character code and normalizes it", () => {

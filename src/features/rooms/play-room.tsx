@@ -5,6 +5,10 @@ import { useRouter } from "next/navigation";
 import { ReportControl } from "@/features/rooms/report-control";
 import { FancyLoader, PageSkeleton } from "@/components/loaders";
 import { readJsonSafe } from "@/lib/http/read-json";
+import {
+  createTurnDeck,
+  getNextDeckCard,
+} from "@/features/game-engine/turn-deck";
 
 type GameData = {
   game: {
@@ -25,6 +29,7 @@ type GameData = {
     endsAt: string;
     status: string;
     isDescriber: boolean;
+    currentCardIndex?: number;
     wordReadyAt?: string | null;
   } | null;
   card: {
@@ -55,31 +60,25 @@ type GameData = {
   preloaded: {
     id: string;
     targetWord?: string;
-    forbiddenWords?: string[];
+    forbiddenWords?: string[] | null;
     category?: string;
     mode?: string;
     prompt?: string;
     choices?: string[] | null;
     clues?: unknown;
     answer?: string;
+    explanation?: string;
+    hint?: { firstLetter: string; answerLength: number; label?: string };
   }[];
   scores: { id: string; name: string; score: number }[];
   players: { id: string; name: string; teamId: string }[];
   playerId: string;
   serverNow: number;
 };
-
-function shuffleDeck<T>(items: T[]): T[] {
-  const shuffled = [...items];
-  for (let index = shuffled.length - 1; index > 0; index -= 1) {
-    const swapIndex = Math.floor(Math.random() * (index + 1));
-    [shuffled[index], shuffled[swapIndex]] = [
-      shuffled[swapIndex],
-      shuffled[index],
-    ];
-  }
-  return shuffled;
-}
+type PromptCard =
+  | GameData["preloaded"][number]
+  | NonNullable<GameData["card"]>
+  | NonNullable<GameData["question"]>;
 
 export function PlayRoom({
   roomCode,
@@ -105,7 +104,7 @@ export function PlayRoom({
   >(null);
   const timeoutSent = useRef(false);
   const turnIdRef = useRef<string | null>(null);
-  const turnDeckRef = useRef<GameData["preloaded"]>([]);
+  const turnDeckRef = useRef<PromptCard[]>([]);
   const currentCardIndexRef = useRef(0);
   const shownPromptId = useRef<string | null>(null);
   const refreshSequence = useRef(0);
@@ -158,14 +157,14 @@ export function PlayRoom({
       hasDataRef.current = true;
       const isNewTurn = next.turn?.id !== turnIdRef.current;
       let turnPreloaded = next.preloaded;
+      let deckReconciled = false;
       if (isNewTurn) {
-        turnPreloaded = shuffleDeck(next.preloaded);
         turnIdRef.current = next.turn?.id ?? null;
         timeoutSent.current = false;
-        turnDeckRef.current = [
-          ...(next.card ? [next.card] : next.question ? [next.question] : []),
-          ...turnPreloaded,
-        ];
+        turnDeckRef.current = createTurnDeck<PromptCard>(
+          next.card ?? next.question,
+          turnPreloaded,
+        );
         currentCardIndexRef.current = 0;
         hasPreloadedRef.current = turnPreloaded.length > 0;
       }
@@ -175,11 +174,23 @@ export function PlayRoom({
         turnPreloaded.length > 0 &&
         turnDeckRef.current.length <= 1
       ) {
-        turnPreloaded = shuffleDeck(turnPreloaded);
-        turnDeckRef.current = [
-          ...(next.card ? [next.card] : next.question ? [next.question] : []),
-          ...turnPreloaded,
-        ];
+        turnDeckRef.current = createTurnDeck<PromptCard>(
+          next.card ?? next.question,
+          turnPreloaded,
+        );
+      }
+      const serverPromptId = next.card?.id ?? next.question?.id;
+      if (
+        !isNewTurn &&
+        serverPromptId &&
+        turnDeckRef.current[currentCardIndexRef.current]?.id !== serverPromptId
+      ) {
+        turnDeckRef.current = createTurnDeck<PromptCard>(
+          next.card ?? next.question,
+          turnPreloaded,
+        );
+        currentCardIndexRef.current = 0;
+        deckReconciled = true;
       }
       setClock(Date.now());
       setClockOffset(next.serverNow - Date.now());
@@ -190,7 +201,9 @@ export function PlayRoom({
         return {
           ...next,
           preloaded:
-            prev.preloaded.length > 0 ? prev.preloaded : turnPreloaded,
+            !deckReconciled && prev.preloaded.length > 0
+              ? prev.preloaded
+              : turnPreloaded,
         };
       });
       setServicePaused(false);
@@ -337,7 +350,10 @@ export function PlayRoom({
         return;
       const previousData = data;
       const currentPromptId = data.card?.id ?? data.question?.id;
-      const nextPreloaded = turnDeckRef.current[currentCardIndexRef.current + 1];
+      const nextPreloaded = getNextDeckCard(
+        turnDeckRef.current,
+        currentCardIndexRef.current,
+      );
       actionInFlightRef.current = true;
       setBusy(true);
       inFlightPatchesRef.current += 1;
@@ -428,7 +444,7 @@ export function PlayRoom({
               : current,
           );
         }
-        refreshAfterAction = !nextPreloaded;
+        refreshAfterAction = !result?.sameTurn || !nextPreloaded;
         setAnswerInput("");
       } catch (cause) {
         if (nextPreloaded) currentCardIndexRef.current -= 1;

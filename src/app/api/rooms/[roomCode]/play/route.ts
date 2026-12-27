@@ -10,6 +10,12 @@ import {
 import { sql, withDbRetry } from "@/lib/db";
 import { broadcastRoomEvent } from "@/lib/realtime/room-events";
 import { MESSAGE_MODES } from "@/features/message/ingestion";
+import {
+  advanceDeckIndex,
+  createTurnDeck,
+  getDeckCard,
+  getNextDeckCard,
+} from "@/features/game-engine/turn-deck";
 export const runtime = "nodejs";
 type Context = { params: Promise<{ roomCode: string }> };
 const actionSchema = z
@@ -94,6 +100,7 @@ async function fetchPlayState(
              rd.id as "roundId", rd.mode as "roundMode",
              rd.settings->>'cardId' as "cardId",
              rd.settings->>'questionId' as "questionId",
+             rd.settings as "roundSettings",
              p.display_name as "activePlayerName",
              tm.name as "teamName"
       from game_row g
@@ -198,6 +205,7 @@ async function fetchPlayState(
     roundMode: string;
     cardId: string | null;
     questionId: string | null;
+    roundSettings: unknown;
     activePlayerName: string;
     teamName: string;
   } | null;
@@ -226,70 +234,119 @@ async function fetchPlayState(
       : game.settings;
 
   const isDescriber = Boolean(turn && turn.activePlayerId === playerId);
+  const initialRoundSettings =
+    typeof turn?.roundSettings === "string"
+      ? JSON.parse(turn.roundSettings)
+      : turn?.roundSettings;
+  let currentCardIndex = Number(initialRoundSettings?.currentCardIndex) || 0;
   let classicPreloaded: Record<string, unknown>[] = [];
   let questionPreloaded: Record<string, unknown>[] = [];
-  if (includePreloaded && isDescriber) {
-    if (turn?.roundMode === "classic") {
-      classicPreloaded = await sql`
-        select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
-               coalesce(cat.name, 'General') as category
-        from public.taboo_cards c
-        left join public.taboo_categories cat on cat.id = c.category_id
-        where c.status = 'published'
-          and (${turn.cardId ?? null}::uuid is null or c.id <> ${turn.cardId ?? null}::uuid)
-          and c.id not in (
-            select (rd.settings->>'cardId')::uuid
-            from public.rounds rd
-            join public.games g on g.id = rd.game_id
-            where g.room_id = ${game.roomId} and nullif(rd.settings->>'cardId','') is not null
-            union
-            select (e.payload->>'cardId')::uuid
-            from public.game_events e
-            join public.games g on g.id = e.game_id
-            where g.room_id = ${game.roomId} and nullif(e.payload->>'cardId','') is not null
-          )
-        order by random() limit 25
-      `;
-      if (classicPreloaded.length === 0) {
-        classicPreloaded = await sql`
-          select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
-                 coalesce(cat.name, 'General') as category
-          from public.taboo_cards c
-          left join public.taboo_categories cat on cat.id = c.category_id
-          where c.status = 'published'
-            and (${turn.cardId ?? null}::uuid is null or c.id <> ${turn.cardId ?? null}::uuid)
-          order by random() limit 25
+
+  // Persist the shuffled turn deck in the round row so a reconnect or a
+  // second tab uses the same order. The round lock makes initialization one-shot.
+  let cardQueue: string[] = [];
+  if (includePreloaded && isDescriber && turn) {
+    const startContentId =
+      turn.roundMode === "classic" ? turn.cardId : turn.questionId;
+    if (startContentId) {
+      const deckState = await sql.begin(async (tx) => {
+        const [round] = await tx`
+          select settings from public.rounds where id=${turn.roundId} for update
         `;
-      }
-    } else if (turn?.questionId) {
-      questionPreloaded = await sql`
-        select id, mode, prompt, choices, clues,
-               case when mode = 'message_taboo' then canonical_answer else null end as answer
-        from public.message_questions
-        where mode = ${turn.roundMode} and active = true and review_status = 'published'
-          and (${turn.questionId ?? null}::uuid is null or id <> ${turn.questionId ?? null}::uuid)
-          and id not in (
-            select (rd.settings->>'questionId')::uuid
-            from public.rounds rd
-            join public.games g on g.id = rd.game_id
-            where g.room_id = ${game.roomId} and nullif(rd.settings->>'questionId','') is not null
-            union
-            select (e.payload->>'questionId')::uuid
-            from public.game_events e
-            join public.games g on g.id = e.game_id
-            where g.room_id = ${game.roomId} and nullif(e.payload->>'questionId','') is not null
-          )
-        order by random() limit 25
-      `;
-      if (questionPreloaded.length === 0) {
-        questionPreloaded = await sql`
-          select id, mode, prompt, choices, clues,
-                 case when mode = 'message_taboo' then canonical_answer else null end as answer
-          from public.message_questions
-          where mode = ${turn.roundMode} and active = true and review_status = 'published'
-            and (${turn.questionId ?? null}::uuid is null or id <> ${turn.questionId ?? null}::uuid)
-          order by random() limit 25
+        const settings =
+          typeof round?.settings === "string"
+            ? JSON.parse(round.settings)
+            : round?.settings;
+        const storedQueue = Array.isArray(settings?.cardQueue)
+          ? settings.cardQueue.map(String)
+          : [];
+        if (storedQueue.length > 0) {
+          return {
+            cardQueue: storedQueue,
+            currentCardIndex: Number(settings?.currentCardIndex) || 0,
+          };
+        }
+        const candidates =
+          turn.roundMode === "classic"
+            ? await tx<{ id: string }[]>`
+                select c.id from public.taboo_cards c
+                where c.status='published' and c.id<>${startContentId}::uuid
+                  and c.id not in (
+                    select (rd.settings->>'cardId')::uuid from public.rounds rd
+                    join public.games g on g.id=rd.game_id
+                    where g.room_id=${game.roomId} and nullif(rd.settings->>'cardId','') is not null
+                    union
+                    select (e.payload->>'cardId')::uuid from public.game_events e
+                    join public.games g on g.id=e.game_id
+                    where g.room_id=${game.roomId} and nullif(e.payload->>'cardId','') is not null
+                  )
+                order by random() limit 100
+              `
+            : await tx<{ id: string }[]>`
+                select q.id from public.message_questions q
+                where q.mode=${turn.roundMode} and q.active=true and q.review_status='published'
+                  and q.id<>${startContentId}::uuid
+                  and q.id not in (
+                    select (rd.settings->>'questionId')::uuid from public.rounds rd
+                    join public.games g on g.id=rd.game_id
+                    where g.room_id=${game.roomId} and nullif(rd.settings->>'questionId','') is not null
+                    union
+                    select (e.payload->>'questionId')::uuid from public.game_events e
+                    join public.games g on g.id=e.game_id
+                    where g.room_id=${game.roomId} and nullif(e.payload->>'questionId','') is not null
+                  )
+                order by random() limit 100
+              `;
+        let candidateIds = candidates;
+        if (candidateIds.length === 0) {
+          candidateIds =
+            turn.roundMode === "classic"
+              ? await tx<{ id: string }[]>`
+                  select id from public.taboo_cards
+                  where status='published' and id<>${startContentId}::uuid
+                  order by random() limit 100
+                `
+              : await tx<{ id: string }[]>`
+                  select id from public.message_questions
+                  where mode=${turn.roundMode} and active=true and review_status='published'
+                    and id<>${startContentId}::uuid
+                  order by random() limit 100
+                `;
+        }
+        const queue = createTurnDeck(
+          { id: startContentId },
+          candidateIds.map((item) => ({ id: String(item.id) })),
+        ).map((item) => item.id);
+        await tx`
+          update public.rounds
+          set settings = coalesce(settings, '{}'::jsonb) ||
+            jsonb_build_object('cardQueue', ${JSON.stringify(queue)}::jsonb, 'currentCardIndex', 0)
+          where id=${turn.roundId}
         `;
+        return { cardQueue: queue, currentCardIndex: 0 };
+      });
+      cardQueue = deckState.cardQueue;
+      currentCardIndex = deckState.currentCardIndex;
+      const remainingIds = cardQueue.slice(currentCardIndex + 1);
+      if (remainingIds.length > 0) {
+        if (turn.roundMode === "classic") {
+          classicPreloaded = await sql`
+            select c.id, c.target_word as "targetWord", c.forbidden_words as "forbiddenWords",
+                   coalesce(cat.name, 'General') as category
+            from unnest(${remainingIds}::uuid[]) with ordinality as deck(id, position)
+            join public.taboo_cards c on c.id=deck.id
+            left join public.taboo_categories cat on cat.id=c.category_id
+            order by deck.position
+          `;
+        } else {
+          questionPreloaded = await sql`
+            select q.id, q.mode, q.prompt, q.choices, q.clues,
+                   case when q.mode = 'message_taboo' then q.canonical_answer else null end as answer
+            from unnest(${remainingIds}::uuid[]) with ordinality as deck(id, position)
+            join public.message_questions q on q.id=deck.id
+            order by deck.position
+          `;
+        }
       }
     }
   }
@@ -488,6 +545,7 @@ async function fetchPlayState(
             endsAt: turn.endsAt,
             status: turn.status,
             isDescriber: turn.activePlayerId === playerId,
+            currentCardIndex,
           }
         : null,
       card,
@@ -585,7 +643,7 @@ export async function PATCH(request: Request, context: Context) {
           await tx`select id from public.game_events where game_id=${game.id} and idempotency_key=${input.idempotencyKey}`;
         if (prior) return { ok: true, duplicate: true };
         const [turn] =
-          await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,t.status,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and (t.id=${input.turnId ?? null}::uuid or (${input.turnId ?? null}::uuid is null and t.status='active')) order by t.turn_order desc limit 1 for update of t`;
+          await tx`select t.id,t.team_id,t.active_player_id,t.started_at,t.ends_at,t.status,rd.id as round_id,rd.mode as round_mode,rd.settings->>'cardId' as card_id,rd.settings->>'questionId' as question_id,rd.settings as round_settings from public.turns t join public.rounds rd on rd.id=t.round_id where rd.game_id=${game.id} and (t.id=${input.turnId ?? null}::uuid or (${input.turnId ?? null}::uuid is null and t.status='active')) order by t.turn_order desc limit 1 for update of t`;
         if (!turn)
           return { error: "There is no active turn.", httpStatus: 409 };
         if (input.turnId && input.turnId !== turn.id) {
@@ -633,9 +691,38 @@ export async function PATCH(request: Request, context: Context) {
           game.mode === "sermon_battles" ? turn.round_mode : game.mode;
         const activeContentId =
           activeMode === "classic" ? turn.card_id : turn.question_id;
+        const currentRoundSettings =
+          typeof turn.round_settings === "string"
+            ? JSON.parse(turn.round_settings)
+            : turn.round_settings;
+        const cardQueue: string[] = Array.isArray(
+          currentRoundSettings?.cardQueue,
+        )
+          ? currentRoundSettings.cardQueue.map(String)
+          : [];
+        const currentCardIndex =
+          Number(currentRoundSettings?.currentCardIndex) || 0;
         if (
           input.currentContentId &&
           input.currentContentId !== activeContentId
+        )
+          return { ok: true, stalePrompt: true };
+        const queueCards = cardQueue.map((id) => ({ id }));
+        const queuedCurrent = getDeckCard(queueCards, currentCardIndex)?.id;
+        const nextQueueIndex = activeContentId
+          ? advanceDeckIndex(queueCards, currentCardIndex, activeContentId)
+          : null;
+        const queuedNext =
+          nextQueueIndex === null
+            ? getNextDeckCard(queueCards, currentCardIndex)?.id
+            : queueCards[nextQueueIndex]?.id;
+        if (queuedCurrent && queuedCurrent !== activeContentId)
+          return { ok: true, stalePrompt: true };
+        if (
+          !timedOut &&
+          queuedNext &&
+          input.nextContentId &&
+          input.nextContentId !== queuedNext
         )
           return { ok: true, stalePrompt: true };
         const [actor] =
@@ -736,7 +823,9 @@ export async function PATCH(request: Request, context: Context) {
             : game.settings;
         if (!timedOut) {
           let nextContent: { id: string } | undefined;
-          if (input.nextContentId) {
+          if (queuedNext) {
+            [nextContent] = [{ id: queuedNext }];
+          } else if (input.nextContentId) {
             [nextContent] =
               activeMode === "classic"
                 ? await tx`select id from public.taboo_cards where id=${input.nextContentId} and status='published'`
@@ -776,16 +865,29 @@ export async function PATCH(request: Request, context: Context) {
             return {
               ok: true,
               roomId: game.room_id as string,
-              eventName: "TURN_ADVANCED",
+              eventName: "CARD_ADVANCED",
               pointsDelta,
               teamId: turn.team_id as string,
             };
           }
-          const roundSettings =
-            activeMode === "classic"
+          const nextIndex =
+            cardQueue.length > 0 ? currentCardIndex + 1 : currentCardIndex;
+          const nextCardQueue =
+            cardQueue.length > 0 && !queuedNext
+              ? [...cardQueue, nextContent.id]
+              : cardQueue;
+          const nextRoundSettings = {
+            ...(typeof currentRoundSettings === "object" && currentRoundSettings
+              ? currentRoundSettings
+              : {}),
+            ...(activeMode === "classic"
               ? { cardId: nextContent.id }
-              : { questionId: nextContent.id };
-          await tx`update public.rounds set settings=${JSON.stringify(roundSettings)}::jsonb where id=${turn.round_id}`;
+              : { questionId: nextContent.id }),
+            ...(nextCardQueue.length > 0
+              ? { cardQueue: nextCardQueue, currentCardIndex: nextIndex }
+              : {}),
+          };
+          await tx`update public.rounds set settings=${JSON.stringify(nextRoundSettings)}::jsonb where id=${turn.round_id}`;
           return {
             ok: true,
             finished: false,
@@ -793,7 +895,14 @@ export async function PATCH(request: Request, context: Context) {
             pointsDelta,
             teamId: turn.team_id as string,
             roomId: game.room_id as string,
-            eventName: "WORD_ADVANCED",
+            eventName: "CARD_ADVANCED",
+            eventPayload: {
+              turnId: turn.id,
+              cardId: nextContent.id,
+              currentCardIndex: nextIndex,
+              teamId: turn.team_id,
+              pointsDelta,
+            },
           };
         }
 
@@ -822,7 +931,7 @@ export async function PATCH(request: Request, context: Context) {
             pointsDelta,
             teamId: turn.team_id as string,
             roomId: game.room_id as string,
-            eventName: "GAME_ENDED",
+            eventName: "GAME_COMPLETED",
           };
         }
         const opposingPlayers = await tx<{ id: string; teamId: string }[]>`
@@ -898,7 +1007,7 @@ export async function PATCH(request: Request, context: Context) {
         await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now(),now()+${seconds}*interval '1 second',${nextRoundNumber})`;
         await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
         const eventName =
-          effectiveAction === "correct" ? "ANSWER_ACCEPTED" : "TURN_ADVANCED";
+          effectiveAction === "correct" ? "ANSWER_ACCEPTED" : "TURN_STARTED";
         return {
           ok: true,
           finished: false,
@@ -916,7 +1025,11 @@ export async function PATCH(request: Request, context: Context) {
         { status: result.httpStatus },
       );
     if ("roomId" in result && result.roomId && result.eventName) {
-      broadcastRoomEvent(result.roomId, result.eventName);
+      broadcastRoomEvent(
+        result.roomId,
+        result.eventName,
+        "eventPayload" in result ? result.eventPayload : undefined,
+      );
     }
     return Response.json(result, {
       headers: { "Cache-Control": "no-store" },
