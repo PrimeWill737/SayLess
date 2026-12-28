@@ -411,7 +411,17 @@ export function PlayRoom({
                 : {}),
               ...(nextPreloaded.hint
                 ? { hint: nextPreloaded.hint }
-                : {}),
+                : typeof nextPreloaded.answer === "string" &&
+                    nextPreloaded.mode !== "who_said_it" &&
+                    nextPreloaded.mode !== "message_taboo"
+                  ? {
+                      hint: {
+                        firstLetter: nextPreloaded.answer.trim().charAt(0),
+                        answerLength: nextPreloaded.answer.trim().length,
+                        label: `Starts with “${nextPreloaded.answer.trim().charAt(0)}” · ${nextPreloaded.answer.trim().length} characters`,
+                      },
+                    }
+                  : {}),
             },
             preloaded: remaining,
           };

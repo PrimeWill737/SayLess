@@ -341,7 +341,15 @@ async function fetchPlayState(
         } else {
           questionPreloaded = await sql`
             select q.id, q.mode, q.prompt, q.choices, q.clues,
-                   case when q.mode = 'message_taboo' then q.canonical_answer else null end as answer
+                   case when q.mode = 'message_taboo' then q.canonical_answer else null end as answer,
+                   case when q.mode not in ('message_taboo', 'who_said_it') and q.canonical_answer is not null
+                     then jsonb_build_object(
+                       'firstLetter', left(trim(q.canonical_answer), 1),
+                       'answerLength', length(trim(q.canonical_answer)),
+                       'label', 'Starts with “' || left(trim(q.canonical_answer), 1) || '” · ' || length(trim(q.canonical_answer)) || ' characters'
+                     )
+                     else null
+                   end as hint
             from unnest(${remainingIds}::uuid[]) with ordinality as deck(id, position)
             join public.message_questions q on q.id=deck.id
             order by deck.position
@@ -1004,9 +1012,7 @@ export async function PATCH(request: Request, context: Context) {
             : { questionId: nextContent.id };
         const [round] =
           await tx`insert into public.rounds (game_id,round_number,mode,status,started_at,settings) values (${game.id},${nextRoundNumber},${nextMode},'active',now(),${JSON.stringify(roundSettings)}::jsonb) returning id`;
-        // Give every turn the same short reveal window as the first turn.
-        // started_at is the point at which the prompt becomes playable.
-        await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now()+interval '4 seconds',now()+(${seconds}+4)*interval '1 second',${nextRoundNumber})`;
+        await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now(),now()+${seconds}*interval '1 second',${nextRoundNumber})`;
         await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
         const eventName =
           effectiveAction === "correct" ? "ANSWER_ACCEPTED" : "TURN_STARTED";
