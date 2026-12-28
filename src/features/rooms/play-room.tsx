@@ -75,10 +75,19 @@ type GameData = {
   playerId: string;
   serverNow: number;
 };
-type PromptCard =
-  | GameData["preloaded"][number]
-  | NonNullable<GameData["card"]>
-  | NonNullable<GameData["question"]>;
+type PromptCard = {
+  id: string;
+  targetWord?: string;
+  forbiddenWords?: string[] | null;
+  category?: string;
+  mode?: string;
+  prompt?: string;
+  choices?: string[] | null;
+  clues?: unknown;
+  answer?: string;
+  explanation?: string;
+  hint?: { firstLetter: string; answerLength: number; label?: string };
+};
 
 export function PlayRoom({
   roomCode,
