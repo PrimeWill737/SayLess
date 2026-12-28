@@ -112,6 +112,7 @@ export function PlayRoom({
     "leave" | "end_game" | null
   >(null);
   const timeoutSent = useRef(false);
+  const timeoutRequestRef = useRef(false);
   const turnIdRef = useRef<string | null>(null);
   const turnDeckRef = useRef<PromptCard[]>([]);
   const currentCardIndexRef = useRef(0);
@@ -275,7 +276,8 @@ export function PlayRoom({
           // Ignore malformed event data and sync anyway.
         }
       }
-      void poll();
+      // Prompt and turn transitions should bypass the periodic poll throttle.
+      void poll(true);
     };
     const onFocus = () => void poll(true);
     const onVisibility = () => {
@@ -300,7 +302,7 @@ export function PlayRoom({
   }, [refresh, roomCode]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setClock(Date.now()), 250);
+    const timer = window.setInterval(() => setClock(Date.now()), 100);
     return () => window.clearInterval(timer);
   }, []);
   const promptId = data?.card?.id ?? data?.question?.id ?? null;
@@ -404,6 +406,12 @@ export function PlayRoom({
               ...(typeof nextPreloaded.answer === "string"
                 ? { answer: nextPreloaded.answer }
                 : {}),
+              ...(typeof nextPreloaded.explanation === "string"
+                ? { explanation: nextPreloaded.explanation }
+                : {}),
+              ...(nextPreloaded.hint
+                ? { hint: nextPreloaded.hint }
+                : {}),
             },
             preloaded: remaining,
           };
@@ -453,7 +461,7 @@ export function PlayRoom({
               : current,
           );
         }
-        refreshAfterAction = !result?.sameTurn || !nextPreloaded;
+        refreshAfterAction = !result?.sameTurn;
         setAnswerInput("");
       } catch (cause) {
         if (nextPreloaded) currentCardIndexRef.current -= 1;
@@ -521,11 +529,17 @@ export function PlayRoom({
       data?.turn &&
       data.game.status === "playing" &&
       !timeoutSent.current &&
+      !timeoutRequestRef.current &&
       !actionInFlightRef.current &&
       !busy
     ) {
+      timeoutRequestRef.current = true;
       timeoutSent.current = true;
-      void submit("skip");
+      // Make the authoritative transition request as soon as the countdown
+      // reaches zero; the preloaded next prompt is displayed optimistically.
+      void submit("skip").finally(() => {
+        timeoutRequestRef.current = false;
+      });
     }
   }, [busy, countdownLeft, data, secondsLeft, servicePaused, submit]);
 
