@@ -1004,7 +1004,9 @@ export async function PATCH(request: Request, context: Context) {
             : { questionId: nextContent.id };
         const [round] =
           await tx`insert into public.rounds (game_id,round_number,mode,status,started_at,settings) values (${game.id},${nextRoundNumber},${nextMode},'active',now(),${JSON.stringify(roundSettings)}::jsonb) returning id`;
-        await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now(),now()+${seconds}*interval '1 second',${nextRoundNumber})`;
+        // Give every turn the same short reveal window as the first turn.
+        // started_at is the point at which the prompt becomes playable.
+        await tx`insert into public.turns (round_id,team_id,active_player_id,started_at,ends_at,turn_order) values (${round.id},${nextPlayer.teamId},${nextPlayer.id},now()+interval '4 seconds',now()+(${seconds}+4)*interval '1 second',${nextRoundNumber})`;
         await tx`update public.games set current_round=${nextRoundNumber} where id=${game.id}`;
         const eventName =
           effectiveAction === "correct" ? "ANSWER_ACCEPTED" : "TURN_STARTED";
